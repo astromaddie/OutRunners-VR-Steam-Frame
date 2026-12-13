@@ -1,0 +1,2688 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4002755929c977bf72d9f8b5637b540947a9da55..061a1814c3226727b808c0ec9fc1778091e4e6f3 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -471,3 +471,31 @@ if(ORUNNERS_REFERENCE_TOOLS)
+ 		target_link_libraries(orunners_assets_check PRIVATE orunners_game orunners_sound orunners_extract)
+ 	endif()
+ endif()
++
++# Linux GLX/OpenXR presentation is opt-in. Without --vr the SDL game still
++# uses its original renderer, even in the VR-enabled build.
++option(ORUNNERS_VR "Enable the Linux OpenXR game port" OFF)
++option(ORUNNERS_VR_PROBE "Build the Linux OpenXR road capture viewer" OFF)
++if(ORUNNERS_VR OR ORUNNERS_VR_PROBE)
++	if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT TARGET outrunners)
++		message(FATAL_ERROR "OutRunners OpenXR needs Linux and SDL2")
++	endif()
++	find_package(OpenXR CONFIG REQUIRED)
++	find_package(OpenGL REQUIRED COMPONENTS OpenGL GLX)
++	find_package(X11 REQUIRED)
++	add_library(orunners_xr STATIC ports/vr/xr_host.c ports/vr/frame_input.c)
++	target_link_libraries(orunners_xr PUBLIC OpenXR::openxr_loader OpenGL::OpenGL OpenGL::GLX X11::X11 m)
++endif()
++if(ORUNNERS_VR)
++	target_compile_definitions(s32runtime PRIVATE ORUNNERS_VR)
++	target_compile_definitions(orunners_game_console PRIVATE ORUNNERS_VR)
++	target_compile_definitions(outrunners PRIVATE ORUNNERS_VR)
++	target_sources(outrunners PRIVATE ports/vr/game_vr.c ports/vr/race_view.c)
++	target_include_directories(outrunners PRIVATE ports/vr)
++	target_link_libraries(outrunners PRIVATE orunners_xr)
++endif()
++if(ORUNNERS_VR_PROBE)
++	add_executable(orunners_road_probe ports/vr/probe.c ports/vr/road.c)
++	target_include_directories(orunners_road_probe PRIVATE runtime/include src)
++	target_link_libraries(orunners_road_probe PRIVATE SDL2::SDL2 orunners_xr)
++endif()
+diff --git a/ports/sdl2/main.c b/ports/sdl2/main.c
+index 783e8ccb1ffb8fbc3f8c7d012591336a8e47cb2e..ea8a3d671f41784492ea0a61d7465854cac18848 100644
+--- a/ports/sdl2/main.c
++++ b/ports/sdl2/main.c
+@@ -69,6 +69,9 @@
+ #include "s32/program.h"
+ #include "s32/script.h"
+ #include "s32/video.h"
++#ifdef ORUNNERS_VR
++#include "game_vr.h"
++#endif
+ #include "sound/chips.h"
+ #include "game/assets.h"
+ #ifndef ORUNNERS_HANDHELD    /* (a device makes nothing from the ROM set: its pack comes with the game) */
+@@ -950,9 +953,61 @@ static const uint32_t *with_controls(const uint32_t *pixels)
+ }
+ #endif
+ 
++#ifdef ORUNNERS_VR
++static bool vr_game, vr_racing;
++static uint64_t vr_preview_frame;
++static const char *vr_preview_prefix;
++static int vr_exit_status;
++
++/* A two-seat game can still use the flat presentation on the panel. */
++static const uint32_t *vr_panel_pixels(int *width)
++{
++	const uint32_t *left = s32_video_frame(0, width);
++	if (pause_shown) {
++		left = pause_pixels[0];
++		*width = pause_widths[0];
++	} else if (prompt_sheet) {
++		int x, y;
++		if (console_controls_place(0, &x, &y))
++			left = with_controls(left);
++	}
++	if (screens_shown() == 1)
++		return left;
++
++	static uint32_t both[S32_VIDEO_HEIGHT][S32_VIDEO_MAX_WIDTH];
++	int right_width;
++	const uint32_t *right = s32_video_frame(1, &right_width);
++	if (pause_shown) {
++		right = pause_pixels[1];
++		right_width = pause_widths[1];
++	}
++	const int half = *width / 2;
++	for (int y = 0; y < S32_VIDEO_HEIGHT / 2; y++)
++		for (int x = 0; x < half; x++) {
++			both[y + S32_VIDEO_HEIGHT / 4][x] = left[y * 2 * S32_VIDEO_MAX_WIDTH + x * 2];
++			both[y + S32_VIDEO_HEIGHT / 4][x + half] =
++				right[y * 2 * S32_VIDEO_MAX_WIDTH + x * right_width / half];
++		}
++	return &both[0][0];
++}
++#endif
++
+ /* The frames drawn into the window */
+ static void show_screens(void)
+ {
++#ifdef ORUNNERS_VR
++	if (vr_game) {
++		if (vr_preview_prefix && program_frames() < vr_preview_frame)
++			return;
++		int width = 0;
++		const uint32_t *picture = vr_panel_pixels(&width);
++		if (!game_vr_picture(picture, width, vr_racing && !pause_shown)) {
++			vr_exit_status = 1;
++			program_stop();
++		}
++		return;
++	}
++#endif
+ 	SDL_Rect source = { 0, 0, 0, 0 };
+ 	const int shown = screens_shown();
+ 	const bool stacked = screens_stacked();
+@@ -1018,6 +1073,18 @@ static uint32_t frames_skipped;    /* the frames not drawn, behind the game's pa
+ 
+ static void on_frame_shown(void)
+ {
++#ifdef ORUNNERS_VR
++	if (vr_game) {
++		vr_racing = (!vr_preview_prefix || program_frames() >= vr_preview_frame)
++			&& game_vr_capture(screens_shown() == 1 && console_can_pause());
++		s32_video_vr_capture(vr_racing);
++		s32_video_show_screens(screens_shown() == 2 || video_hashes ? 3 : 1);
++		s32_video_draw_frame();
++		s32_video_vr_capture(false);
++		show_screens();
++		return;
++	}
++#endif
+ 	/* the video draws the screens the window shows alone (both where the frames' hashes are written, or the
+ 	   right one is the route map beside the race) */
+ #ifdef ORUNNERS_TOUCH
+@@ -1267,6 +1334,27 @@ static uint32_t read_actions(const Uint8 *keys)
+ {
+ 	uint32_t held = 0;
+ 
++#ifdef ORUNNERS_VR
++	if (vr_game) {
++		const vr_pad *pad = game_vr_pad();
++		const unsigned buttons = pad->buttons;
++		if ((buttons & VR_BUTTON(VR_UP)) || pad->menu_y > .55f)
++			held |= ACTION_BIT(ACTION_UP);
++		if ((buttons & VR_BUTTON(VR_DOWN)) || pad->menu_y < -.55f)
++			held |= ACTION_BIT(ACTION_DOWN);
++		if ((buttons & VR_BUTTON(VR_LEFT)) || pad->steer < -.55f)
++			held |= ACTION_BIT(ACTION_LEFT);
++		if ((buttons & VR_BUTTON(VR_RIGHT)) || pad->steer > .55f)
++			held |= ACTION_BIT(ACTION_RIGHT);
++		if (buttons & VR_BUTTON(VR_ACCEPT))
++			held |= ACTION_BIT(ACTION_ACCEPT);
++		if (buttons & (VR_BUTTON(VR_BACK) | VR_BUTTON(VR_VIEW)))
++			held |= ACTION_BIT(ACTION_BACK);
++		if (buttons & VR_BUTTON(VR_START))
++			held |= ACTION_BIT(ACTION_START) | PAUSE_BIT;
++	}
++#endif
++
+ 	if (keys[SDL_SCANCODE_UP])
+ 		held |= ACTION_BIT(ACTION_UP);
+ 	if (keys[SDL_SCANCODE_DOWN])
+@@ -1632,6 +1720,16 @@ static void on_controls_update(void)
+ 	read_events();
+ 	if (script)
+ 	{
++#ifdef ORUNNERS_VR
++		if (vr_preview_prefix) {
++			/* Same two menu actions as tests/console/arcade_niagara.txt. */
++			if (s32_board.frame == 600)
++				console_actions(ACTION_BIT(ACTION_START));
++			if (s32_board.frame == 660)
++				console_actions(ACTION_BIT(ACTION_ACCEPT));
++			s32_video_set_wide_side(S32_VIDEO_WIDE_SIDE_MOST);
++		}
++#endif
+ 		s32_script_apply(script, s32_board.frame);
+ 		return;
+ 	}
+@@ -1650,7 +1748,11 @@ static void on_controls_update(void)
+ 		/* the menus' actions newly pressed; EXIT; the settings OPTIONS changed */
+ 		const uint32_t held = read_actions(keys);
+ 
+-		s32_video_set_wide_side(console_wide_side());    /* (before VBLANK's sprites and the frame) */
++		s32_video_set_wide_side(
++#ifdef ORUNNERS_VR
++			vr_game && screens_shown() == 1 ? S32_VIDEO_WIDE_SIDE_MOST :
++#endif
++			console_wide_side());    /* (before VBLANK's sprites and the frame) */
+ 
+ 		if (console_can_pause() && (held & ~actions_held & PAUSE_BIT))
+ 			pause_requested = true;    /* (run_pause, once the frame is done) */
+@@ -1773,6 +1875,26 @@ static void on_controls_update(void)
+ #endif
+ 	}
+ 
++#ifdef ORUNNERS_VR
++	if (vr_game) {
++		const vr_pad *pad = game_vr_pad();
++		const unsigned buttons = pad->buttons;
++		stick_wheel((int)(SDL_clamp(pad->steer, -1.f, 1.f) * 32767), &wheels[0]);
++		const int pedal_gas = (int)(SDL_clamp(pad->gas, 0.f, 1.f) * 255);
++		const int pedal_brake = (int)(SDL_clamp(pad->brake, 0.f, 1.f) * 255);
++		if (pedal_gas > gases[0])
++			gases[0] = pedal_gas;
++		if (pedal_brake > brakes[0])
++			brakes[0] = pedal_brake;
++		shift_up[0] |= (buttons & VR_BUTTON(VR_SHIFT_UP)) != 0;
++		shift_down[0] |= (buttons & VR_BUTTON(VR_SHIFT_DOWN)) != 0;
++		music[0] |= (buttons & VR_BUTTON(VR_MUSIC)) != 0;
++		previous[0] |= (buttons & VR_BUTTON(VR_LEFT)) != 0;
++		next[0] |= (buttons & VR_BUTTON(VR_RIGHT)) != 0;
++		start[0] |= (buttons & (VR_BUTTON(VR_START) | VR_BUTTON(VR_ACCEPT))) != 0;
++	}
++#endif
++
+ #ifdef ORUNNERS_CONSOLE
+ 	/* the console: no coins, no operator's switches; a seat whose screen is not shown is let alone */
+ 	for (int player = 0; player < PLAYERS; player++)
+@@ -1945,6 +2067,13 @@ static void run_pause(void)
+ 
+ static void wait_for_frame(void)
+ {
++#ifdef ORUNNERS_VR
++	if (vr_game) {
++		if (!game_vr_wait(audio, pause_shown))
++			program_stop();
++		return;
++	}
++#endif
+ 	const uint64_t frequency = SDL_GetPerformanceFrequency();
+ 	uint64_t now = SDL_GetPerformanceCounter();
+ 
+@@ -2097,6 +2226,15 @@ static void on_frame_done(void)
+ 	if (sound_hashes)
+ 		fprintf(sound_hashes, "%" PRIu64 " %016" PRIx64 " %016" PRIx64 "\n", frame, sound_chips_frame_hash(),
+ 			sound_board_state_hash());
++#ifdef ORUNNERS_VR
++	if (vr_preview_prefix && frame >= vr_preview_frame) {
++		if (!game_vr_preview()) {
++			fprintf(stderr, "[vr] no live race preview at frame %" PRIu64 "\n", frame);
++			vr_exit_status = 1;
++		}
++		program_stop();
++	}
++#endif
+ 	if (script && s32_script_frames(script) && program_frames() >= s32_script_frames(script))
+ 		program_stop();
+ 
+@@ -2209,6 +2347,16 @@ static int app_folder(const char *base, char *folder, size_t size);
+    launcher's saves and mods follow it). The caller frees it (SDL_free) */
+ static char *saves_folder(void)
+ {
++#ifdef ORUNNERS_VR
++	const char *vr_data = SDL_getenv("ORUNNERS_VR_DATA_DIR");
++	if (vr_data && vr_data[0] == '/') {
++		const size_t length = strlen(vr_data);
++		char *path = SDL_malloc(length + 2);
++		if (path)
++			snprintf(path, length + 2, "%s/", vr_data);
++		return path;
++	}
++#endif
+ #ifdef __SWITCH__
+ 	mkdir(SWITCH_FOLDER, 0777);
+ 	return SDL_strdup(SWITCH_FOLDER "/");
+@@ -2528,6 +2676,20 @@ int main(int argc, char **argv)
+ 			fast = true;
+ 		else if (strcmp(argv[index], "--assets") == 0 && index + 1 < argc)
+ 			assets_path = argv[++index];
++#ifdef ORUNNERS_VR
++		else if (strcmp(argv[index], "--vr") == 0 || strcmp(argv[index], "--vr-theatre") == 0)
++			vr_game = true;
++		else if (strcmp(argv[index], "--vr-preview") == 0 && index + 2 < argc)
++		{
++			char *end;
++			const char *number = argv[++index];
++			vr_preview_frame = strtoull(number, &end, 10);
++			if (!vr_preview_frame || end == number || *end)
++				return fail("Invalid VR preview frame.", number);
++			vr_preview_prefix = argv[++index];
++			vr_game = true;
++		}
++#endif
+ #ifndef ORUNNERS_HANDHELD
+ 		else if (strcmp(argv[index], "--game") == 0 && index + 1 < argc)
+ 			set_path = argv[++index];
+@@ -2543,6 +2705,12 @@ int main(int argc, char **argv)
+ 		if (!script)
+ 			return fail("The control script cannot be read.", error);
+ 	}
++#ifdef ORUNNERS_VR
++	if (vr_preview_prefix && !script)
++		return fail("The VR preview needs the Arcade race input script.", "--script");
++	if (vr_preview_prefix)
++		fast = true;
++#endif
+ 	fast = fast && script;
+ 	hashes = open_hashes(hashes_path);
+ 	video_hashes = open_hashes(video_hashes_path);
+@@ -2730,7 +2898,11 @@ int main(int argc, char **argv)
+ 	if (window)
+ 		apply_window_settings();
+ #endif
+-	renderer = window ? SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED) : NULL;
++	renderer = window ? SDL_CreateRenderer(window, -1,
++#ifdef ORUNNERS_VR
++		vr_game ? SDL_RENDERER_SOFTWARE :
++#endif
++		SDL_RENDERER_ACCELERATED) : NULL;
+ 	if (window && !renderer)
+ 		renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+ 	texture = renderer ? SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING,
+@@ -2791,8 +2963,28 @@ int main(int argc, char **argv)
+ 	program_frame_done = on_frame_done;
+ 	next_frame = SDL_GetPerformanceCounter();
+ 
++#ifdef ORUNNERS_VR
++	if (vr_game) {
++		if (!game_vr_open(vr_preview_prefix)) {
++			fprintf(stderr, "[vr] could not start the OpenXR renderer\n");
++			SDL_Quit();
++			return 1;
++		}
++		s32_video_vr_enable(true);
++	}
++#endif
++
+ 	program_run();
+ 
++#ifdef ORUNNERS_VR
++	if (vr_game)
++		game_vr_close();
++	if (vr_preview_prefix) {
++		SDL_Quit();
++		return vr_exit_status;
++	}
++#endif
++
+ 	/* what the game keeps stays in memory while it runs and is written here, as it is left (and where Android
+ 	   sends it to the background): a write to the disk can take long enough to hold the picture and the sound */
+ 	save_eeprom();
+@@ -2820,5 +3012,9 @@ int main(int argc, char **argv)
+ #ifdef __ANDROID__
+ 	exit(0);    /* (the app's process ends with the game: Android would start the next one in it, as this one left it) */
+ #endif
++#ifdef ORUNNERS_VR
++	return vr_exit_status;
++#else
+ 	return 0;
++#endif
+ }
+diff --git a/ports/vr/frame_input.c b/ports/vr/frame_input.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..e40e0072ebf03eadb973bbc92008a2cfebec894c
+--- /dev/null
++++ b/ports/vr/frame_input.c
+@@ -0,0 +1,153 @@
++#include "frame_input.h"
++
++#include <math.h>
++#include <stdio.h>
++
++enum { STEER, GAS, BRAKE, ACCEPT, BACK, MUSIC, SHIFT_DOWN, SHIFT_UP, START, VIEW, UP, DOWN, LEFT, RIGHT };
++
++static const char *const names[FRAME_ACTION_COUNT] = {
++	"steer", "accelerate", "brake", "confirm", "back", "radio", "shift_down", "shift_up",
++	"start_pause", "view", "up", "down", "left", "right"
++};
++static const char *const labels[FRAME_ACTION_COUNT] = {
++	"Steer", "Accelerate", "Brake", "Confirm", "Back", "Radio", "Shift Down", "Shift Up",
++	"Start or Pause", "View", "Up", "Down", "Left", "Right"
++};
++
++#define L "/user/hand/left/input/"
++#define R "/user/hand/right/input/"
++static const char *const frame_paths[FRAME_ACTION_COUNT] = {
++	L "thumbstick", R "trigger/value", L "trigger/value", R "a/click", R "b/click", R "y/click",
++	L "bumper/click", R "bumper/click", R "menu/click", L "view/click",
++	L "dpad_up/click", L "dpad_down/click", L "dpad_left/click", L "dpad_right/click"
++};
++static const char *const index_paths[FRAME_ACTION_COUNT] = {
++	L "thumbstick", R "trigger/value", L "trigger/value", R "a/click", R "b/click",
++	R "thumbstick/click", L "squeeze/value", R "squeeze/value", L "b/click", L "a/click"
++};
++static const char *const touch_paths[FRAME_ACTION_COUNT] = {
++	L "thumbstick", R "trigger/value", L "trigger/value", R "a/click", R "b/click",
++	R "thumbstick/click", L "squeeze/value", R "squeeze/value", L "menu/click", L "y/click"
++};
++#undef L
++#undef R
++
++static bool suggest(const frame_input *input, XrInstance instance, const char *profile,
++	const char *const *paths)
++{
++	XrPath interaction = XR_NULL_PATH;
++	XrActionSuggestedBinding bindings[FRAME_ACTION_COUNT];
++	uint32_t count = 0;
++	if (XR_FAILED(xrStringToPath(instance, profile, &interaction)))
++		return false;
++	for (int i = 0; i < FRAME_ACTION_COUNT; i++) {
++		if (!paths[i])
++			continue;
++		XrPath path;
++		if (XR_FAILED(xrStringToPath(instance, paths[i], &path)))
++			return false;
++		bindings[count++] = (XrActionSuggestedBinding){input->actions[i], path};
++	}
++	const XrInteractionProfileSuggestedBinding suggested = {
++		.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING,
++		.interactionProfile = interaction, .countSuggestedBindings = count, .suggestedBindings = bindings
++	};
++	const XrResult result = xrSuggestInteractionProfileBindings(instance, &suggested);
++	fprintf(stderr, "[vr] binding %s result=%d\n", profile, result);
++	return XR_SUCCEEDED(result);
++}
++
++bool frame_input_open(frame_input *input, XrInstance instance, XrSession session, bool frame_extension)
++{
++	const XrActionSetCreateInfo set = {
++		.type = XR_TYPE_ACTION_SET_CREATE_INFO, .actionSetName = "racing", .localizedActionSetName = "Racing"
++	};
++	if (XR_FAILED(xrCreateActionSet(instance, &set, &input->set)))
++		return false;
++	for (int i = 0; i < FRAME_ACTION_COUNT; i++) {
++		XrActionCreateInfo action = {
++			.type = XR_TYPE_ACTION_CREATE_INFO,
++			.actionType = i == STEER ? XR_ACTION_TYPE_VECTOR2F_INPUT
++				: i <= BRAKE ? XR_ACTION_TYPE_FLOAT_INPUT : XR_ACTION_TYPE_BOOLEAN_INPUT
++		};
++		snprintf(action.actionName, sizeof(action.actionName), "%s", names[i]);
++		snprintf(action.localizedActionName, sizeof(action.localizedActionName), "%s", labels[i]);
++		const XrResult result = xrCreateAction(input->set, &action, &input->actions[i]);
++		if (XR_FAILED(result)) {
++			fprintf(stderr, "[vr] action %s result=%d\n", names[i], result);
++			return false;
++		}
++	}
++	if (frame_extension && !suggest(input, instance, "/interaction_profiles/valve/frame_controller_valve", frame_paths))
++		return false;
++	const bool index = suggest(input, instance, "/interaction_profiles/valve/index_controller", index_paths);
++	const bool touch = suggest(input, instance, "/interaction_profiles/oculus/touch_controller", touch_paths);
++	if (!frame_extension && !index && !touch)
++		return false;
++	const XrSessionActionSetsAttachInfo attach = {
++		.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO, .countActionSets = 1, .actionSets = &input->set
++	};
++	const XrResult result = xrAttachSessionActionSets(session, &attach);
++	fprintf(stderr, "[vr] attached racing actions result=%d\n", result);
++	return XR_SUCCEEDED(result);
++}
++
++vr_pad frame_input_sample(frame_input *input, XrSession session, bool focused)
++{
++	vr_pad pad = {0};
++	if (!input->set || !focused) {
++		input->neutral = false;
++		return pad;
++	}
++	const XrActiveActionSet active = {input->set, XR_NULL_PATH};
++	const XrActionsSyncInfo sync = {
++		.type = XR_TYPE_ACTIONS_SYNC_INFO, .countActiveActionSets = 1, .activeActionSets = &active
++	};
++	if (xrSyncActions(session, &sync) != XR_SUCCESS) {
++		input->neutral = false;
++		return pad;
++	}
++	for (int i = 0; i < FRAME_ACTION_COUNT; i++) {
++		const XrActionStateGetInfo get = {.type = XR_TYPE_ACTION_STATE_GET_INFO, .action = input->actions[i]};
++		if (i == STEER) {
++			XrActionStateVector2f stick = {.type = XR_TYPE_ACTION_STATE_VECTOR2F};
++			if (XR_SUCCEEDED(xrGetActionStateVector2f(session, &get, &stick)) && stick.isActive) {
++				pad.steer = stick.currentState.x;
++				pad.menu_y = stick.currentState.y;
++			}
++		} else if (i <= BRAKE) {
++			XrActionStateFloat pedal = {.type = XR_TYPE_ACTION_STATE_FLOAT};
++			if (XR_SUCCEEDED(xrGetActionStateFloat(session, &get, &pedal)) && pedal.isActive) {
++				if (i == GAS)
++					pad.gas = pedal.currentState;
++				else
++					pad.brake = pedal.currentState;
++			}
++		} else {
++			XrActionStateBoolean button = {.type = XR_TYPE_ACTION_STATE_BOOLEAN};
++			if (XR_SUCCEEDED(xrGetActionStateBoolean(session, &get, &button)) && button.isActive && button.currentState)
++				pad.buttons |= 1u << (i - ACCEPT);
++		}
++	}
++	if (!input->neutral) {
++		input->neutral = !pad.buttons && fabsf(pad.steer) < .2f && fabsf(pad.menu_y) < .2f
++			&& pad.gas < .12f && pad.brake < .12f;
++		return (vr_pad){0};
++	}
++	return pad;
++}
++
++void frame_input_log_profile(XrInstance instance, XrSession session)
++{
++	for (int hand = 0; hand < 2; hand++) {
++		XrPath path;
++		XrInteractionProfileState profile = {.type = XR_TYPE_INTERACTION_PROFILE_STATE};
++		if (XR_SUCCEEDED(xrStringToPath(instance, hand ? "/user/hand/right" : "/user/hand/left", &path))
++			&& XR_SUCCEEDED(xrGetCurrentInteractionProfile(session, path, &profile)) && profile.interactionProfile) {
++			char name[XR_MAX_PATH_LENGTH];
++			uint32_t size = 0;
++			if (XR_SUCCEEDED(xrPathToString(instance, profile.interactionProfile, sizeof(name), &size, name)))
++				fprintf(stderr, "[vr] %s controller: %s\n", hand ? "right" : "left", name);
++		}
++	}
++}
+diff --git a/ports/vr/frame_input.h b/ports/vr/frame_input.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c1203baf292a749a0df4fadea91267f7346e1704
+--- /dev/null
++++ b/ports/vr/frame_input.h
+@@ -0,0 +1,17 @@
++#ifndef ORUNNERS_FRAME_INPUT_H
++#define ORUNNERS_FRAME_INPUT_H
++
++#include "xr_host.h"
++
++enum { FRAME_ACTION_COUNT = 14 };
++typedef struct {
++	XrActionSet set;
++	XrAction actions[FRAME_ACTION_COUNT];
++	bool neutral;
++} frame_input;
++
++bool frame_input_open(frame_input *input, XrInstance instance, XrSession session, bool frame_extension);
++vr_pad frame_input_sample(frame_input *input, XrSession session, bool focused);
++void frame_input_log_profile(XrInstance instance, XrSession session);
++
++#endif
+diff --git a/ports/vr/game_vr.c b/ports/vr/game_vr.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..56b63ef959f7ed8fb88b9123db87a0c3021efe0e
+--- /dev/null
++++ b/ports/vr/game_vr.c
+@@ -0,0 +1,261 @@
++#define GL_GLEXT_PROTOTYPES
++#include "game_vr.h"
++#include "race_view.h"
++
++#include <GL/gl.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static struct {
++	SDL_Window *window;
++	SDL_GLContext context;
++	xr_host *host;
++	vr_pad pad;
++	XrTime previous, view_pressed, first_focused;
++	uint64_t phase;
++	unsigned pending_ticks;
++	bool active, audio_live, have_audio_state, recentered;
++	bool race_picture, have_picture, timed_out;
++	const char *preview_prefix;
++	unsigned smoke_seconds;
++	Uint64 start;
++	uint64_t submitted, simulation_ticks, standby;
++} vr;
++
++static void draw_eye(XrPosef pose, XrFovf fov, const xr_eye_target *target, void *data)
++{
++	(void)data;
++	race_view_draw(pose, fov, target);
++}
++
++bool game_vr_open(const char *preview_prefix)
++{
++	vr.preview_prefix = preview_prefix;
++	const char *duration = SDL_getenv("ORUNNERS_VR_SMOKE_EXIT");
++	if (duration) {
++		char *end;
++		const unsigned long seconds = strtoul(duration, &end, 10);
++		if (end != duration && !*end && seconds >= 1 && seconds <= 30)
++			vr.smoke_seconds = (unsigned)seconds;
++	}
++
++	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
++	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
++	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
++	vr.window = SDL_CreateWindow("OutRunners VR", 0, 0, 64, 64, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
++	vr.context = vr.window ? SDL_GL_CreateContext(vr.window) : NULL;
++	if (!vr.context || !race_view_init()) {
++		fprintf(stderr, "[vr] GL initialization failed: %s\n", SDL_GetError());
++		game_vr_close();
++		return false;
++	}
++	if (!preview_prefix) {
++		vr.host = xr_host_open(true);
++		if (!vr.host) {
++			game_vr_close();
++			return false;
++		}
++	}
++	vr.start = SDL_GetTicks64();
++	vr.active = true;
++	return true;
++}
++
++void game_vr_close(void)
++{
++	if (vr.context) {
++		SDL_GL_MakeCurrent(vr.window, vr.context);
++		xr_host_close(vr.host);
++		race_view_destroy();
++		SDL_GL_DeleteContext(vr.context);
++	}
++	if (vr.window)
++		SDL_DestroyWindow(vr.window);
++	if (vr.active)
++		fprintf(stderr, "[vr] summary: %llu stereo submissions, %llu simulation ticks, %llu standby frames\n",
++			(unsigned long long)vr.submitted, (unsigned long long)vr.simulation_ticks,
++			(unsigned long long)vr.standby);
++	vr.host = NULL;
++	vr.context = NULL;
++	vr.window = NULL;
++	vr.active = false;
++}
++
++bool game_vr_capture(bool single_player)
++{
++	return race_view_capture(single_player);
++}
++
++bool game_vr_picture(const uint32_t *pixels, int width, bool racing)
++{
++	if (racing != vr.race_picture || !vr.have_picture)
++		fprintf(stderr, "[vr] presentation: %s\n", racing ? "curved stereo theatre" : "curved menu screen");
++	vr.race_picture = racing;
++	vr.have_picture = true;
++	return SDL_GL_MakeCurrent(vr.window, vr.context) == 0 && race_view_upload(pixels, width, racing);
++}
++
++static void audio_state(SDL_AudioDeviceID audio, bool live)
++{
++	if (!audio || (vr.have_audio_state && vr.audio_live == live))
++		return;
++	if (!live) {
++		SDL_PauseAudioDevice(audio, 1);
++		SDL_ClearQueuedAudio(audio);
++	} else
++		SDL_PauseAudioDevice(audio, 0);
++	vr.audio_live = live;
++	vr.have_audio_state = true;
++}
++
++static void buttons(const xr_tick *tick)
++{
++	vr.pad = tick->pad;
++	const bool view = (vr.pad.buttons & VR_BUTTON(VR_VIEW)) != 0;
++	if (view && !vr.view_pressed)
++		vr.view_pressed = tick->time;
++	if (view && !vr.recentered && tick->time - vr.view_pressed >= 1000000000ll) {
++		xr_host_recenter(vr.host);
++		vr.recentered = true;
++	}
++	vr.pad.buttons &= ~VR_BUTTON(VR_VIEW);
++	/* Short View is a Back tap. A long hold belongs only to Recentre. */
++	if (!view && vr.view_pressed) {
++		if (!vr.recentered)
++			vr.pad.buttons |= VR_BUTTON(VR_VIEW);
++		vr.view_pressed = 0;
++		vr.recentered = false;
++	}
++}
++
++bool game_vr_wait(SDL_AudioDeviceID audio, bool paused)
++{
++	if (!vr.host)
++		return true;
++	if (vr.pending_ticks) {
++		vr.pending_ticks--;
++		vr.simulation_ticks++;
++		return true;
++	}
++	for (;;) {
++		xr_tick tick;
++		SDL_PumpEvents();
++		const Uint64 elapsed = SDL_GetTicks64() - vr.start;
++		if (vr.smoke_seconds && elapsed >= vr.smoke_seconds * 1000u) {
++			xr_host_request_exit(vr.host);
++			vr.timed_out = true;
++		}
++		if (vr.timed_out && elapsed > (vr.smoke_seconds + 4) * 1000u)
++			return false;
++		if (!xr_host_step(vr.host, draw_eye, NULL, &tick))
++			return false;
++		vr.submitted += tick.rendering;
++		if (!tick.time || !tick.rendering || !tick.focused) {
++			vr.standby += tick.time != 0 && !tick.rendering;
++			audio_state(audio, false);
++			vr.previous = 0;
++			vr.phase = 0;
++			vr.pad = (vr_pad){0};
++			vr.view_pressed = 0;
++			vr.recentered = false;
++			vr.first_focused = 0;
++			if (!tick.time)
++				SDL_Delay(10);
++			continue;
++		}
++
++		audio_state(audio, !paused);
++		if (!vr.first_focused) {
++			vr.first_focused = tick.time;
++			xr_host_recenter(vr.host);
++			fprintf(stderr, "[vr] display period %.3f ms\n", (double)tick.period / 1e6);
++		}
++		buttons(&tick);
++		XrDuration elapsed_ns = vr.previous ? tick.time - vr.previous : tick.period;
++		vr.previous = tick.time;
++		if (elapsed_ns <= 0)
++			continue;
++		/* Keep the board's 60 Hz cadence. Stall recovery never catches
++		   up by more than two guest ticks on one display frame. */
++		if (elapsed_ns > 33000000ll)
++			elapsed_ns = 33000000ll;
++		vr.phase += (uint64_t)elapsed_ns * 60;
++		if (vr.phase >= 1000000000u) {
++			vr.pending_ticks = (unsigned)(vr.phase / 1000000000u) - 1;
++			vr.phase %= 1000000000u;
++			vr.simulation_ticks++;
++			return true;
++		}
++	}
++}
++
++const vr_pad *game_vr_pad(void)
++{
++	return &vr.pad;
++}
++
++static bool write_ppm(const char *path, int width, int height)
++{
++	const size_t row = (size_t)width * 3;
++	uint8_t *pixels = malloc(row * height);
++	if (!pixels)
++		return false;
++	glPixelStorei(GL_PACK_ALIGNMENT, 1);
++	glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
++	glPixelStorei(GL_PACK_ALIGNMENT, 4);
++	FILE *file = fopen(path, "wb");
++	bool ok = file && glGetError() == GL_NO_ERROR;
++	if (file) {
++		ok = ok && fprintf(file, "P6\n%d %d\n255\n", width, height) > 0;
++		for (int y = height - 1; ok && y >= 0; y--)
++			ok = fwrite(pixels + (size_t)y * row, 1, row, file) == row;
++		ok = fclose(file) == 0 && ok;
++	}
++	free(pixels);
++	return ok;
++}
++
++bool game_vr_preview(void)
++{
++	if (!vr.preview_prefix || !vr.race_picture || !race_view_valid())
++		return false;
++	enum { SIZE = 900 };
++	const XrPosef poses[] = {
++		{.orientation = {0, 0, 0, 1}, .position = {-.032f, 0, 0}},
++		{.orientation = {0, 0, 0, 1}, .position = {.032f, 0, 0}},
++		{.orientation = {0, -.422618f, 0, .906308f}, .position = {.17943f, .10f, -.02451f}},
++		{.orientation = {0, -.422618f, 0, .906308f}, .position = {.22057f, .10f, .02451f}},
++		{.orientation = {0, 1, 0, 0}}
++	};
++	const char *names[] = {"left", "right", "turned", "turned-right", "rear"};
++	const XrFovf fov = {.angleLeft = -.82f, .angleRight = .82f, .angleDown = -.82f, .angleUp = .82f};
++	GLuint fbo, colour, depth;
++	glGenFramebuffers(1, &fbo);
++	glGenRenderbuffers(1, &colour);
++	glGenRenderbuffers(1, &depth);
++	glBindRenderbuffer(GL_RENDERBUFFER, colour);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_SRGB8_ALPHA8, SIZE, SIZE);
++	glBindRenderbuffer(GL_RENDERBUFFER, depth);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, SIZE, SIZE);
++	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, colour);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
++	glViewport(0, 0, SIZE, SIZE);
++	glEnable(GL_FRAMEBUFFER_SRGB);
++	bool ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++	for (size_t i = 0; ok && i < sizeof(poses) / sizeof(poses[0]); i++) {
++		char path[1024];
++		glClearColor(.004f, .006f, .012f, 1);
++		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++		const XrVector3f head = i == 2 || i == 3 ? (XrVector3f){.20f, .10f, 0} : (XrVector3f){0};
++		const xr_eye_target target = {fbo, SIZE, SIZE, head};
++		race_view_draw(poses[i], fov, &target);
++		const int length = snprintf(path, sizeof(path), "%s-%s.ppm", vr.preview_prefix, names[i]);
++		ok = length > 0 && (size_t)length < sizeof(path) && write_ppm(path, SIZE, SIZE);
++	}
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	glDeleteFramebuffers(1, &fbo);
++	glDeleteRenderbuffers(1, &depth);
++	glDeleteRenderbuffers(1, &colour);
++	return ok;
++}
+diff --git a/ports/vr/game_vr.h b/ports/vr/game_vr.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..12d501f0db8bc521ea7bdd2fa994c0eab5a57361
+--- /dev/null
++++ b/ports/vr/game_vr.h
+@@ -0,0 +1,15 @@
++#ifndef ORUNNERS_GAME_VR_H
++#define ORUNNERS_GAME_VR_H
++
++#include "xr_host.h"
++#include <SDL.h>
++
++bool game_vr_open(const char *preview_prefix);
++void game_vr_close(void);
++bool game_vr_capture(bool single_player);
++bool game_vr_picture(const uint32_t *pixels, int width, bool racing);
++bool game_vr_wait(SDL_AudioDeviceID audio, bool paused);
++const vr_pad *game_vr_pad(void);
++bool game_vr_preview(void);
++
++#endif
+diff --git a/ports/vr/launch-frame.sh b/ports/vr/launch-frame.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..baab3aa1535828132a607358131c9148f05cf34a
+--- /dev/null
++++ b/ports/vr/launch-frame.sh
+@@ -0,0 +1,30 @@
++#!/usr/bin/env bash
++set -euo pipefail
++umask 077
++package="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
++data="${XDG_DATA_HOME:-$HOME/.local/share}/OutRunnersVR"
++profile="$data"
++unset ORUNNERS_VR_SMOKE_EXIT
++if [[ -f "$data/smoke.once" ]]; then
++    seconds="$(cat -- "$data/smoke.once")"
++    unlink -- "$data/smoke.once"
++    if [[ ! "$seconds" =~ ^([1-9]|[12][0-9]|30)$ ]]; then
++        printf 'Invalid OutRunners VR smoke test duration: %s\n' "$seconds" >&2
++        exit 2
++    fi
++    profile="$data/smoke"
++    export ORUNNERS_VR_SMOKE_EXIT="$seconds"
++fi
++mkdir -p -- "$profile"
++export ORUNNERS_VR_DATA_DIR="$profile"
++export SDL_VIDEODRIVER=x11
++
++if [[ ! -s "$data/outrunners.assets" ]]; then
++    if [[ ! -f "$data/orunners.zip" ]]; then
++        printf 'Place your MAME World orunners.zip in %s\n' "$data" >&2
++        exit 1
++    fi
++    ORUNNERS_VR_DATA_DIR="$data" "$package/OutRunners" --prepare --game "$data/orunners.zip"
++    exec "$package/OutRunners" --vr --assets "$data/assets"
++fi
++exec "$package/OutRunners" --vr --assets "$data/outrunners.assets"
+diff --git a/ports/vr/probe.c b/ports/vr/probe.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..27e4ebbbe3ef3d7096d7138d982853cbd4b3e36c
+--- /dev/null
++++ b/ports/vr/probe.c
+@@ -0,0 +1,279 @@
++/* A frozen road capture viewed from real OpenXR eye poses. */
++#define GL_GLEXT_PROTOTYPES
++
++#include "road.h"
++#include "xr_host.h"
++
++#include <SDL.h>
++#include <GL/gl.h>
++
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct {
++	GLuint framebuffer, depth, program, vao, buffer;
++	GLsizei vertices;
++	GLint position, orientation, tangents;
++} renderer;
++
++static GLuint compile_shader(GLenum type, const char *source)
++{
++	const GLuint shader = glCreateShader(type);
++	glShaderSource(shader, 1, &source, NULL);
++	glCompileShader(shader);
++	GLint success = 0;
++	glGetShaderiv(shader, GL_COMPILE_STATUS, &success);
++	if (success)
++		return shader;
++	char message[1024];
++	glGetShaderInfoLog(shader, sizeof(message), NULL, message);
++	fprintf(stderr, "%s\n", message);
++	glDeleteShader(shader);
++	return 0;
++}
++
++static bool renderer_init(renderer *r, const road_mesh *mesh)
++{
++	const char *vs =
++		"#version 430 core\n"
++		"layout(location=0) in vec3 point;\n"
++		"layout(location=1) in vec2 road;\n"
++		"uniform vec3 eye; uniform vec4 rotation, fov;\n"
++		"out vec2 lane;\n"
++		"void main() {\n"
++		"  vec3 p = point - eye;\n"
++		"  vec3 t = 2.0 * cross(rotation.xyz, p);\n"
++		"  p += rotation.w * t + cross(rotation.xyz, t);\n"
++		"  float d = -p.z;\n"
++		"  gl_Position = vec4((2.0*p.x-(fov.x+fov.y)*d)/(fov.y-fov.x),\n"
++		"    (2.0*p.y-(fov.z+fov.w)*d)/(fov.w-fov.z),\n"
++		"    (200.08*d-32.0)/199.92, d);\n"
++		"  lane = road;\n"
++		"}\n";
++	const char *fs =
++		"#version 430 core\n"
++		"in vec2 lane; out vec4 colour;\n"
++		"void main() {\n"
++		"  float x = abs(lane.x);\n"
++		"  float w = max(fwidth(x), 0.0001);\n"
++		"  float edge = smoothstep(0.92-w,0.92+w,x);\n"
++		"  float stripe = 1.0-smoothstep(0.018-w,0.018+w,x);\n"
++		"  vec3 surface = mix(vec3(0.12,0.15,0.18)*lane.y,vec3(0.62,0.38,0.09),edge);\n"
++		"  colour = vec4(mix(surface,vec3(0.62,0.7,0.76),stripe),1.0);\n"
++		"}\n";
++	const GLuint vertex = compile_shader(GL_VERTEX_SHADER, vs);
++	const GLuint fragment = compile_shader(GL_FRAGMENT_SHADER, fs);
++	if (!vertex || !fragment) {
++		if (vertex)
++			glDeleteShader(vertex);
++		if (fragment)
++			glDeleteShader(fragment);
++		return false;
++	}
++	r->program = glCreateProgram();
++	glAttachShader(r->program, vertex);
++	glAttachShader(r->program, fragment);
++	glLinkProgram(r->program);
++	glDeleteShader(fragment);
++	glDeleteShader(vertex);
++	GLint linked = 0;
++	glGetProgramiv(r->program, GL_LINK_STATUS, &linked);
++	if (!linked) {
++		char message[1024];
++		glGetProgramInfoLog(r->program, sizeof(message), NULL, message);
++		fprintf(stderr, "%s\n", message);
++		return false;
++	}
++	r->position = glGetUniformLocation(r->program, "eye");
++	r->orientation = glGetUniformLocation(r->program, "rotation");
++	r->tangents = glGetUniformLocation(r->program, "fov");
++	r->vertices = (GLsizei)mesh->count;
++	glGenVertexArrays(1, &r->vao);
++	glBindVertexArray(r->vao);
++	glGenBuffers(1, &r->buffer);
++	glBindBuffer(GL_ARRAY_BUFFER, r->buffer);
++	glBufferData(GL_ARRAY_BUFFER, mesh->count * sizeof(road_vertex), mesh->vertices, GL_STATIC_DRAW);
++	glEnableVertexAttribArray(0);
++	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(road_vertex), (void *)offsetof(road_vertex, x));
++	glEnableVertexAttribArray(1);
++	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(road_vertex), (void *)offsetof(road_vertex, side));
++	glGenFramebuffers(1, &r->framebuffer);
++	glGenRenderbuffers(1, &r->depth);
++	return glGetError() == GL_NO_ERROR;
++}
++
++static void renderer_destroy(const renderer *r)
++{
++	glDeleteRenderbuffers(1, &r->depth);
++	glDeleteFramebuffers(1, &r->framebuffer);
++	glDeleteBuffers(1, &r->buffer);
++	glDeleteVertexArrays(1, &r->vao);
++	glDeleteProgram(r->program);
++}
++
++static void set_target_size(const renderer *r, int width, int height)
++{
++	glBindRenderbuffer(GL_RENDERBUFFER, r->depth);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, width, height);
++	glBindFramebuffer(GL_FRAMEBUFFER, r->framebuffer);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, r->depth);
++}
++
++static bool draw(const renderer *r, GLuint texture, int width, int height, XrPosef pose, XrFovf fov)
++{
++	glBindFramebuffer(GL_FRAMEBUFFER, r->framebuffer);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++		fprintf(stderr, "[gl] incomplete road framebuffer\n");
++		return false;
++	}
++	glViewport(0, 0, width, height);
++	glEnable(GL_DEPTH_TEST);
++	glEnable(GL_FRAMEBUFFER_SRGB);
++	glClearColor(0.021f, 0.040f, 0.060f, 1.0f);
++	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++	glUseProgram(r->program);
++	glUniform3f(r->position, pose.position.x, pose.position.y, pose.position.z);
++	const XrQuaternionf q = pose.orientation;
++	glUniform4f(r->orientation, -q.x, -q.y, -q.z, q.w);
++	glUniform4f(r->tangents, tanf(fov.angleLeft), tanf(fov.angleRight),
++		tanf(fov.angleDown), tanf(fov.angleUp));
++	glBindVertexArray(r->vao);
++	glDrawArrays(GL_TRIANGLES, 0, r->vertices);
++	const GLenum result = glGetError();
++	if (result != GL_NO_ERROR)
++		fprintf(stderr, "[gl] road draw: 0x%x\n", result);
++	return result == GL_NO_ERROR;
++}
++
++static void draw_probe(XrPosef pose, XrFovf fov, const xr_eye_target *target, void *data)
++{
++	(void)target;
++	const renderer *r = data;
++	glEnable(GL_DEPTH_TEST);
++	glUseProgram(r->program);
++	glUniform3f(r->position, pose.position.x, pose.position.y, pose.position.z);
++	const XrQuaternionf q = pose.orientation;
++	glUniform4f(r->orientation, -q.x, -q.y, -q.z, q.w);
++	glUniform4f(r->tangents, tanf(fov.angleLeft), tanf(fov.angleRight),
++		tanf(fov.angleDown), tanf(fov.angleUp));
++	glBindVertexArray(r->vao);
++	glDrawArrays(GL_TRIANGLES, 0, r->vertices);
++}
++
++static bool run_xr(renderer *r, unsigned seconds)
++{
++	xr_host *host = xr_host_open(false);
++	if (!host)
++		return false;
++	unsigned submitted = 0;
++	const Uint64 start = SDL_GetTicks64();
++	while (SDL_GetTicks64() - start < (seconds + 5) * 1000u) {
++		if (SDL_GetTicks64() - start >= seconds * 1000u)
++			xr_host_request_exit(host);
++		xr_tick tick;
++		SDL_PumpEvents();
++		if (!xr_host_step(host, draw_probe, r, &tick))
++			break;
++		submitted += tick.rendering;
++		if (!tick.time)
++			SDL_Delay(10);
++	}
++	xr_host_close(host);
++	printf("[openxr] %u stereo road frames submitted\n", submitted);
++	return submitted != 0;
++}
++
++static bool write_ppm(const char *path, int width, int height)
++{
++	const size_t row = (size_t)width * 3;
++	uint8_t *pixels = malloc(row * height);
++	if (!pixels)
++		return false;
++	glPixelStorei(GL_PACK_ALIGNMENT, 1);
++	glReadPixels(0, 0, width, height, GL_RGB, GL_UNSIGNED_BYTE, pixels);
++	FILE *output = fopen(path, "wb");
++	bool ok = output && glGetError() == GL_NO_ERROR;
++	if (output) {
++		ok = ok && fprintf(output, "P6\n%d %d\n255\n", width, height) > 0;
++		for (int y = height - 1; y >= 0 && ok; y--)
++			ok = fwrite(pixels + (size_t)y * row, 1, row, output) == row;
++		ok = fclose(output) == 0 && ok;
++	}
++	free(pixels);
++	return ok;
++}
++
++static bool preview(const renderer *r, const char *prefix)
++{
++	enum { WIDTH = 900, HEIGHT = 600 };
++	const XrFovf fov = {.angleLeft = -.83f, .angleRight = .83f, .angleDown = -.63f, .angleUp = .63f};
++	const XrPosef poses[] = {
++		{.orientation = {0, 0, 0, 1}, .position = {-.032f, 0, 0}},
++		{.orientation = {0, 0, 0, 1}, .position = {.032f, 0, 0}},
++		{.orientation = {0, -.258819f, 0, .965926f}, .position = {.25f, .12f, 0}}
++	};
++	const char *names[] = {"left", "right", "turned"};
++	GLuint texture;
++	glGenTextures(1, &texture);
++	glBindTexture(GL_TEXTURE_2D, texture);
++	glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, WIDTH, HEIGHT);
++	set_target_size(r, WIDTH, HEIGHT);
++	bool ok = true;
++	for (size_t i = 0; i < sizeof(poses) / sizeof(poses[0]) && ok; i++) {
++		char path[1024];
++		const int length = snprintf(path, sizeof(path), "%s-%s.ppm", prefix, names[i]);
++		ok = length > 0 && (size_t)length < sizeof(path)
++			&& draw(r, texture, WIDTH, HEIGHT, poses[i], fov) && write_ppm(path, WIDTH, HEIGHT);
++	}
++	glDeleteTextures(1, &texture);
++	return ok;
++}
++
++int main(int argc, char **argv)
++{
++	const bool inspect = argc == 3 && strcmp(argv[2], "--inspect") == 0;
++	const bool offscreen = argc == 4 && strcmp(argv[2], "--preview") == 0;
++	char *parse_end = NULL;
++	unsigned long seconds = 8;
++	if (argc == 3 && !inspect)
++		seconds = strtoul(argv[2], &parse_end, 10);
++	if (argc < 2 || (argc > 3 && !offscreen)
++		|| (parse_end && (*parse_end || seconds < 1 || seconds > 120))) {
++		fprintf(stderr, "Usage: %s WORK_RAM_BIN [SECONDS | --inspect | --preview PREFIX]\n", argv[0]);
++		return 2;
++	}
++	road_mesh mesh = {0};
++	if (!road_load(&mesh, argv[1], 120))
++		return 1;
++	printf("[road] %zu strips; %zu native points; centre projection error RMS %.2f px, max %.2f px\n",
++		mesh.count / 6, mesh.compared_points, mesh.rms_error, mesh.max_error);
++	if (inspect)
++		return 0;
++	if (SDL_Init(SDL_INIT_VIDEO) < 0) {
++		fprintf(stderr, "%s\n", SDL_GetError());
++		return 1;
++	}
++	SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
++	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
++	SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
++	SDL_Window *window = SDL_CreateWindow("OutRunners Road Probe", 0, 0, 64, 64,
++		SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
++	SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
++	if (!context)
++		fprintf(stderr, "%s\n", SDL_GetError());
++	renderer r = {0};
++	const bool ok = context && renderer_init(&r, &mesh)
++		&& (offscreen ? preview(&r, argv[3]) : run_xr(&r, (unsigned)seconds));
++	if (context) {
++		renderer_destroy(&r);
++		SDL_GL_DeleteContext(context);
++	}
++	if (window)
++		SDL_DestroyWindow(window);
++	SDL_Quit();
++	return ok ? 0 : 1;
++}
+diff --git a/ports/vr/race_view.c b/ports/vr/race_view.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..5397b49e8fa10b9f944462878c68c0f13aec63eb
+--- /dev/null
++++ b/ports/vr/race_view.c
+@@ -0,0 +1,528 @@
++/* The Multi 32 still draws and mixes once. Both eyes share that scanout,
++   its separated ground and background, and the depths of its sprite groups. */
++#define GL_GLEXT_PROTOTYPES
++#include "race_view.h"
++
++#include "game/support.h"
++#include "ram.h"
++#include "s32/video.h"
++
++#include <GL/gl.h>
++#include <math.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++
++enum { WIDTH = S32_VIDEO_MAX_WIDTH, HEIGHT = S32_VIDEO_HEIGHT };
++enum { FLAT, DISTANT, GROUND, IDS, STAGE, AMBIENCE, TEXTURES };
++enum { TERRAIN, SPRITE, HUD, BACKDROP };
++enum { LIGHT_COLS = 6, LIGHT_ROWS = 4, STAGE_SCALE = 2 };
++static const float units_per_metre = 120;
++static const float screen_radius = 3.0f;
++static const float screen_half_arc = 1.27409035f;    /* 146 degrees across */
++static const float screen_half_height = 1.72618789f; /* arc length at the native 496:224 aspect */
++static const float stage_depth_range = 4.8f;        /* metres behind the screen */
++
++_Static_assert(WIDTH == 496 && HEIGHT == 224, "The theatre shader uses native scanout size");
++
++typedef struct {
++	float x, y, z, u, v, tag;
++} vertex;
++
++typedef struct {
++	int left, top, right, bottom;
++} bounds;
++
++static struct {
++	GLuint stage_program, theatre_program, vao, triangle, buffer, texture[TEXTURES];
++	GLuint stage_fbo, stage_depth;
++	GLint stage_eye, stage_fov, stage_mode, stage_width;
++	GLint theatre_eye, theatre_q, theatre_fov, theatre_screen, theatre_stereo;
++	int width;
++	float row_z[HEIGHT + 1];
++	float layer_z[0x19c];
++	float light[LIGHT_ROWS][LIGHT_COLS][3];
++	bool ready, racing, have_depths, have_light;
++	unsigned terrain_count, sprite_count, hud_count;
++	vertex mesh[(HEIGHT + S32_VR_SPRITE_SLOTS + 2) * 6];
++} view;
++
++static GLuint shader(GLenum type, const char *text)
++{
++	const GLuint name = glCreateShader(type);
++	glShaderSource(name, 1, &text, NULL);
++	glCompileShader(name);
++	GLint compiled = 0;
++	glGetShaderiv(name, GL_COMPILE_STATUS, &compiled);
++	if (compiled)
++		return name;
++	char error[1024] = "";
++	glGetShaderInfoLog(name, sizeof(error), NULL, error);
++	fprintf(stderr, "[vr] race shader: %s\n", error);
++	glDeleteShader(name);
++	return 0;
++}
++
++static GLuint make_program(const char *vs, const char *fs)
++{
++	const GLuint vertex_shader = shader(GL_VERTEX_SHADER, vs);
++	const GLuint fragment_shader = shader(GL_FRAGMENT_SHADER, fs);
++	GLuint program = 0;
++	if (vertex_shader && fragment_shader) {
++		program = glCreateProgram();
++		glAttachShader(program, vertex_shader);
++		glAttachShader(program, fragment_shader);
++		glLinkProgram(program);
++		GLint linked = 0;
++		glGetProgramiv(program, GL_LINK_STATUS, &linked);
++		if (!linked) {
++			char error[1024] = "";
++			glGetProgramInfoLog(program, sizeof(error), NULL, error);
++			fprintf(stderr, "[vr] shader link: %s\n", error);
++			glDeleteProgram(program);
++			program = 0;
++		}
++	}
++	if (vertex_shader)
++		glDeleteShader(vertex_shader);
++	if (fragment_shader)
++		glDeleteShader(fragment_shader);
++	return program;
++}
++
++/* One off-axis race image per eye. The plane at screen_radius is the
++   convergence surface, and the road and moving objects stay behind it. */
++static const char *stage_vs =
++	"#version 430 core\n"
++	"layout(location=0) in vec3 point; layout(location=1) in vec2 pixel;\n"
++	"layout(location=2) in float id;\n"
++	"uniform vec3 eye; uniform vec4 fov;\n"
++	"out vec2 uv; flat out uint tag;\n"
++	"void main() {\n"
++	" uv=pixel; tag=uint(id); vec3 p=point-eye; float d=-p.z;\n"
++	" gl_Position=vec4((2.0*p.x-(fov.x+fov.y)*d)/(fov.y-fov.x),\n"
++	"                  (2.0*p.y-(fov.z+fov.w)*d)/(fov.w-fov.z),\n"
++	"                  (30.1*d-3.0)/29.9,d);\n"
++	"}\n";
++
++static const char *stage_fs =
++	"#version 430 core\n"
++	"layout(binding=0) uniform sampler2D scanout;\n"
++	"layout(binding=1) uniform sampler2D distant;\n"
++	"layout(binding=2) uniform sampler2D ground;\n"
++	"layout(binding=3) uniform usampler2D ids;\n"
++	"uniform int mode, width;\n"
++	"in vec2 uv; flat in uint tag; out vec4 colour;\n"
++	"void main() {\n"
++	" ivec2 p=ivec2(clamp(uv,vec2(0),vec2(width-1,223)));\n"
++	" if (mode==3) { colour=vec4(texelFetch(distant,p,0).rgb,1); return; }\n"
++	" if (mode==0) { colour=texelFetch(ground,p,0); if (colour.a==0.0) discard; return; }\n"
++	" uint key=texelFetch(ids,p,0).r;\n"
++	" if (key!=(mode==2 ? 65535u : tag)) discard;\n"
++	" colour=vec4(texelFetch(scanout,p,0).rgb,1);\n"
++	"}\n";
++
++static const char *theatre_vs =
++	"#version 430 core\n"
++	"out vec2 ndc;\n"
++	"void main() {\n"
++	" ndc=vec2((gl_VertexID<<1)&2,gl_VertexID&2)*2.0-1.0;\n"
++	" gl_Position=vec4(ndc,0,1);\n"
++	"}\n";
++
++static const char *theatre_fs =
++	"#version 430 core\n"
++	"layout(binding=0) uniform sampler2D scanout;\n"
++	"layout(binding=4) uniform sampler2D stage;\n"
++	"layout(binding=5) uniform sampler2D ambience;\n"
++	"uniform vec3 eye; uniform vec4 q, fov, screen; uniform bool stereo;\n"
++	"in vec2 ndc; out vec4 colour;\n"
++	"vec3 rot(vec4 r,vec3 p) { vec3 t=2.0*cross(r.xyz,p); return p+r.w*t+cross(r.xyz,t); }\n"
++	"void main() {\n"
++	" const vec3 room=vec3(0.0025,0.0034,0.0055);\n"
++	" vec2 t=ndc*0.5+0.5;\n"
++	" vec3 ray=rot(q,normalize(vec3(mix(fov.x,fov.y,t.x),mix(fov.z,fov.w,t.y),-1.0)));\n"
++	/* Intersect each actual eye ray with the same curved aperture. Its
++	   border, picture, and spill all use the same hit point. */
++	" float a=dot(ray.xz,ray.xz), b=dot(eye.xz,ray.xz);\n"
++	" float c=dot(eye.xz,eye.xz)-screen.x*screen.x;\n"
++	" float det=b*b-a*c;\n"
++	" float reach=(-b+sqrt(max(0.0,det)))/max(a,0.00001);\n"
++	" vec3 hit=eye+ray*reach;\n"
++	" float yaw=atan(hit.x,-hit.z);\n"
++	" vec2 delta=abs(vec2(yaw,hit.y/screen.x))-vec2(screen.y,screen.z/screen.x);\n"
++	" float d=length(max(delta,0.0))+min(max(delta.x,delta.y),0.0);\n"
++	" float aa=clamp(fwidth(d)*0.5,0.0002,0.005);\n"
++	" vec2 flatUV=vec2(yaw/screen.y,-hit.y/screen.z)*0.5+0.5;\n"
++	" if (c>=0.0 || reach<=0.0 || a<0.00001 || d>0.41) { colour=vec4(room,1); return; }\n"
++	/* Coarse colours only. There is no artwork sampling in the halo. */
++	" vec3 tint=texture(ambience,clamp(flatUV,0.0,1.0)).rgb;\n"
++	" float halo=smoothstep(0.015,0.06,d)*(1.0-smoothstep(0.06,0.40,d));\n"
++	" float rim=1.0-smoothstep(0.004,0.009,abs(d-0.008));\n"
++	" vec3 outside=room+0.19*halo*tint+rim*(0.014+0.061*tint);\n"
++	" if (d>=aa) { colour=vec4(outside,1); return; }\n"
++	" vec2 p=clamp(flatUV,0.0,1.0)*vec2(496,224)-vec2((496.0-screen.w)*0.5,0);\n"
++	" vec3 art=vec3(0);\n"
++	" if (p.x>=0.0 && p.x<=screen.w) {\n"
++	"   if (stereo) {\n"
++	"     vec2 pixel=clamp(vec2(p.x,224.0-p.y)*2.0,vec2(0.5),vec2(screen.w*2.0,448.0)-0.5);\n"
++	"     art=texture(stage,pixel/vec2(992,448)).rgb;\n"
++	"   } else {\n"
++	"     art=texelFetch(scanout,ivec2(clamp(p,vec2(0),vec2(screen.w-1.0,223))),0).rgb;\n"
++	"   }\n"
++	" }\n"
++	" colour=vec4(mix(outside,art,1.0-smoothstep(-aa,aa,d)),1);\n"
++	"}\n";
++
++bool race_view_init(void)
++{
++	view.stage_program = make_program(stage_vs, stage_fs);
++	view.theatre_program = make_program(theatre_vs, theatre_fs);
++	if (!view.stage_program || !view.theatre_program)
++		return false;
++
++	view.stage_eye = glGetUniformLocation(view.stage_program, "eye");
++	view.stage_fov = glGetUniformLocation(view.stage_program, "fov");
++	view.stage_mode = glGetUniformLocation(view.stage_program, "mode");
++	view.stage_width = glGetUniformLocation(view.stage_program, "width");
++	view.theatre_eye = glGetUniformLocation(view.theatre_program, "eye");
++	view.theatre_q = glGetUniformLocation(view.theatre_program, "q");
++	view.theatre_fov = glGetUniformLocation(view.theatre_program, "fov");
++	view.theatre_screen = glGetUniformLocation(view.theatre_program, "screen");
++	view.theatre_stereo = glGetUniformLocation(view.theatre_program, "stereo");
++	glGenVertexArrays(1, &view.vao);
++	glGenVertexArrays(1, &view.triangle);
++	glGenBuffers(1, &view.buffer);
++	glBindVertexArray(view.vao);
++	glBindBuffer(GL_ARRAY_BUFFER, view.buffer);
++	glEnableVertexAttribArray(0);
++	glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(vertex), (void *)offsetof(vertex, x));
++	glEnableVertexAttribArray(1);
++	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(vertex), (void *)offsetof(vertex, u));
++	glEnableVertexAttribArray(2);
++	glVertexAttribPointer(2, 1, GL_FLOAT, GL_FALSE, sizeof(vertex), (void *)offsetof(vertex, tag));
++
++	glGenTextures(TEXTURES, view.texture);
++	for (int i = 0; i < TEXTURES; i++) {
++		const int w = i == STAGE ? WIDTH * STAGE_SCALE : i == AMBIENCE ? LIGHT_COLS : WIDTH;
++		const int h = i == STAGE ? HEIGHT * STAGE_SCALE : i == AMBIENCE ? LIGHT_ROWS : HEIGHT;
++		const int filter = i >= STAGE ? GL_LINEAR : GL_NEAREST;
++		glActiveTexture(GL_TEXTURE0 + i);
++		glBindTexture(GL_TEXTURE_2D, view.texture[i]);
++		glTexStorage2D(GL_TEXTURE_2D, 1, i == IDS ? GL_R16UI : GL_SRGB8_ALPHA8, w, h);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++	}
++	glGenFramebuffers(1, &view.stage_fbo);
++	glGenRenderbuffers(1, &view.stage_depth);
++	glBindRenderbuffer(GL_RENDERBUFFER, view.stage_depth);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, WIDTH * STAGE_SCALE, HEIGHT * STAGE_SCALE);
++	glBindFramebuffer(GL_FRAMEBUFFER, view.stage_fbo);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, view.texture[STAGE], 0);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, view.stage_depth);
++	const bool complete = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	return complete && glGetError() == GL_NO_ERROR;
++}
++
++void race_view_destroy(void)
++{
++	glDeleteRenderbuffers(1, &view.stage_depth);
++	glDeleteFramebuffers(1, &view.stage_fbo);
++	glDeleteTextures(TEXTURES, view.texture);
++	glDeleteBuffers(1, &view.buffer);
++	glDeleteVertexArrays(1, &view.vao);
++	glDeleteVertexArrays(1, &view.triangle);
++	if (view.stage_program)
++		glDeleteProgram(view.stage_program);
++	if (view.theatre_program)
++		glDeleteProgram(view.theatre_program);
++	memset(&view, 0, sizeof(view));
++}
++
++static void depth_table(void)
++{
++	/* The native integer depth table has 0x3000 entries. Invert it at
++	   each order slot's midpoint to keep all parts of a sprite together. */
++	int first[0x19c] = {0}, last[0x19c] = {0};
++	for (int d = 0x40; d < 0x3000; d++) {
++		const unsigned layer = depth_layers_by_depth[d];
++		if (layer >= 0x19c)
++			continue;
++		if (!first[layer])
++			first[layer] = d;
++		last[layer] = d;
++	}
++	for (int i = 0; i < 0x19c; i++)
++		view.layer_z[i] = first[i] ? (first[i] + last[i]) * (0.5f / units_per_metre) : 0;
++	view.have_depths = true;
++}
++
++bool race_view_capture(bool single_player)
++{
++	if (!single_player)
++		return false;
++	const struct screen *seat = &game->screen_1;
++	const uint32_t address = seat->shown_view;
++	const uint32_t begin = SCREEN_1 + offsetof(struct screen, views);
++	if (seat->game_mode != 6 || !seat->race_running || !seat->eye_distance
++		|| address < begin || address >= begin + sizeof(seat->views)
++		|| (address - begin) % sizeof(struct view))
++		return false;
++	const unsigned count = seat->draw_distance >> 7;
++	if (count < 2 || count > sizeof(seat->projected_segments) / sizeof(seat->projected_segments[0]))
++		return false;
++
++	/* The projection scale is 4096 * focal / distance. Where the road
++	   folds over itself, the nearest interval owns the scanline. */
++	float inverse[HEIGHT + 1] = {0};
++	int last_y = 0;
++	float last_inverse = 0;
++	for (unsigned i = 0; i < count; i++) {
++		const struct projected_segment *segment = &seat->projected_segments[i];
++		if (!segment->scale) {
++			last_inverse = 0;
++			continue;
++		}
++		const int y = (int16_t)segment->y + seat->sprite_origin_y;
++		const float here = segment->scale / (4096.0f * seat->eye_distance);
++		if (last_inverse > 0 && y != last_y) {
++			const int min_y = y < last_y ? y : last_y;
++			const int max_y = y < last_y ? last_y : y;
++			for (int row = min_y < 0 ? 0 : min_y; row <= max_y && row <= HEIGHT; row++) {
++				const float t = (float)(row - last_y) / (float)(y - last_y);
++				const float inverse_z = last_inverse + t * (here - last_inverse);
++				inverse[row] = fmaxf(inverse_z, inverse[row]);
++			}
++		}
++		last_inverse = here;
++		last_y = y;
++	}
++	int first = 0;
++	while (first <= HEIGHT && inverse[first] == 0)
++		first++;
++	if (first == HEIGHT + 1)
++		return false;
++	/* Interpolate the occasional unsampled row. Use a continuous edge at
++	   the last valid interval instead of pulling triangles to infinity. */
++	for (int row = 0; row < first; row++)
++		inverse[row] = inverse[first];
++	for (int row = first + 1; row <= HEIGHT; row++) {
++		if (inverse[row])
++			continue;
++		int next = row + 1;
++		while (next <= HEIGHT && !inverse[next])
++			next++;
++		const float end = next <= HEIGHT ? inverse[next] : inverse[row - 1];
++		const float from = inverse[row - 1];
++		for (int i = row; i < next; i++)
++			inverse[i] = from + (end - from) * (float)(i - row + 1) / (float)(next - row + 1);
++		row = next - 1;
++	}
++	for (int row = 0; row <= HEIGHT; row++)
++		view.row_z[row] = fminf(110.0f, fmaxf(1.65f, 1.0f / (units_per_metre * inverse[row])));
++	if (!view.have_depths)
++		depth_table();
++
++	return true;
++}
++
++static vertex place(float x, float y, float depth, unsigned id, bool overlay)
++{
++	const float z = overlay ? screen_radius : screen_radius + .06f + stage_depth_range * depth / (depth + 8);
++	const float scale = (2 * screen_half_height / HEIGHT) * z / screen_radius;
++	return (vertex){(x - view.width / 2.0f) * scale, (HEIGHT / 2.0f - y) * scale, -z, x, y, id};
++}
++
++static void quad(vertex *out, float x0, float y0, float x1, float y1, float near_z, float far_z,
++	unsigned id, bool overlay)
++{
++	const vertex tl = place(x0, y0, near_z, id, overlay);
++	const vertex tr = place(x1, y0, near_z, id, overlay);
++	const vertex bl = place(x0, y1, far_z, id, overlay);
++	const vertex br = place(x1, y1, far_z, id, overlay);
++	out[0] = tl;
++	out[1] = bl;
++	out[2] = tr;
++	out[3] = tr;
++	out[4] = bl;
++	out[5] = br;
++}
++
++static void upload(int index, int width, const void *data)
++{
++	glActiveTexture(GL_TEXTURE0 + index);
++	glBindTexture(GL_TEXTURE_2D, view.texture[index]);
++	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, HEIGHT,
++		index == IDS ? GL_RED_INTEGER : GL_BGRA,
++		index == IDS ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE, data);
++}
++
++/* At most 24 smooth colour regions around the screen, averaged from the
++   current picture and eased over several ticks. No source shapes survive
++   in this texture; it is illumination, independent of either eye image. */
++static void update_light(const uint32_t *pixels, int width)
++{
++	uint8_t colours[LIGHT_ROWS][LIGHT_COLS][4];
++	for (int i = 0; i < LIGHT_ROWS; i++)
++		for (int j = 0; j < LIGHT_COLS; j++) {
++			const int x0 = width * j / LIGHT_COLS;
++			const int x1 = width * (j + 1) / LIGHT_COLS;
++			const int y0 = HEIGHT * i / LIGHT_ROWS;
++			const int y1 = HEIGHT * (i + 1) / LIGHT_ROWS;
++			unsigned sum[3] = {0}, count = 0;
++			for (int y = y0; y < y1; y += 4)
++				for (int x = x0; x < x1; x += 4) {
++					const uint32_t p = pixels[y * WIDTH + x];
++					sum[0] += (p >> 16) & 255;
++					sum[1] += (p >> 8) & 255;
++					sum[2] += p & 255;
++					count++;
++				}
++			for (int c = 0; c < 3; c++) {
++				const float sample = (float)sum[c] / count;
++				float *stored = &view.light[i][j][c];
++				*stored = view.have_light ? *stored + .15f * (sample - *stored) : sample;
++				colours[i][j][c] = (uint8_t)(*stored + .5f);
++			}
++			colours[i][j][3] = 255;
++		}
++	view.have_light = true;
++	glActiveTexture(GL_TEXTURE0 + AMBIENCE);
++	glBindTexture(GL_TEXTURE_2D, view.texture[AMBIENCE]);
++	glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LIGHT_COLS, LIGHT_ROWS, GL_RGBA, GL_UNSIGNED_BYTE, colours);
++}
++
++bool race_view_upload(const uint32_t *pixels, int width, bool racing)
++{
++	if (width < LIGHT_COLS || width > WIDTH || !pixels)
++		return false;
++	view.width = width;
++	view.racing = racing;
++	view.terrain_count = view.sprite_count = view.hud_count = 0;
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, WIDTH);
++	upload(FLAT, width, pixels);
++
++	if (racing) {
++		/* The far plate extends only inside the eye picture, far enough
++		   to cover its viewport after the allowed stereo camera offset. */
++		quad(view.mesh, 0, 0, width, HEIGHT, 1, 1, S32_VR_HUD, true);
++		quad(view.mesh + 6, -80, -48, width + 80, HEIGHT + 48, 110, 110, 0, false);
++		const s32_vr_layers *layers = s32_video_vr_layers();
++		const uint16_t *depths = s32_video_vr_depths();
++		static bounds boxes[S32_VR_SPRITE_SLOTS];
++		for (int i = 0; i < S32_VR_SPRITE_SLOTS; i++)
++			boxes[i] = (bounds){WIDTH, HEIGHT, 0, 0};
++		for (int y = 0; y < HEIGHT; y++)
++			for (int x = 0; x < width; x++) {
++				const unsigned id = layers->ids[y][x];
++				if (!id || id > S32_VR_SPRITE_SLOTS)
++					continue;
++				bounds *b = &boxes[id - 1];
++				if (x < b->left)
++					b->left = x;
++				if (x + 1 > b->right)
++					b->right = x + 1;
++				if (y < b->top)
++					b->top = y;
++				b->bottom = y + 1;
++			}
++
++		upload(DISTANT, width, layers->distant);
++		upload(GROUND, width, layers->ground);
++		upload(IDS, width, layers->ids);
++		for (int y = 0; y < HEIGHT; y++)
++			quad(view.mesh + 12 + y * 6, 0, y, width, y + 1,
++				view.row_z[y], view.row_z[y + 1], 0, false);
++		view.terrain_count = HEIGHT * 6;
++		for (int pass = 0; pass < 2; pass++)
++			for (unsigned i = 0; i < S32_VR_SPRITE_SLOTS; i++) {
++				const bounds b = boxes[i];
++				if (b.left >= b.right || b.top >= b.bottom)
++					continue;
++				const unsigned layer = depths[i] ? depths[i] - 1 : 0x19c;
++				const bool hud = layer >= 0x19c;
++				if (hud != (pass != 0))
++					continue;
++				const float depth = hud ? 0 : view.layer_z[layer];
++				const float z = depth > 0 ? fmaxf(depth, 1.60f) : 16;
++				quad(view.mesh + 12 + view.terrain_count + view.sprite_count + view.hud_count,
++					b.left, b.top, b.right, b.bottom, z, z, i + 1, hud);
++				if (hud)
++					view.hud_count += 6;
++				else
++					view.sprite_count += 6;
++			}
++	}
++	glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
++	update_light(pixels, width);
++	if (racing) {
++		glBindBuffer(GL_ARRAY_BUFFER, view.buffer);
++		glBufferData(GL_ARRAY_BUFFER, (12 + view.terrain_count + view.sprite_count + view.hud_count) * sizeof(vertex),
++			view.mesh, GL_STREAM_DRAW);
++	}
++	view.ready = glGetError() == GL_NO_ERROR;
++	if (!view.ready)
++		fprintf(stderr, "[vr] scanout upload failed\n");
++	return view.ready;
++}
++
++static void draw_stage(XrVector3f eye, XrVector3f head)
++{
++	/* Leaning moves the screen at full scale. Inside the picture, cap
++	   the virtual camera's travel smoothly to limit cutout disocclusion. */
++	eye.x += .6f * tanhf(head.x / .6f) - head.x;
++	eye.y += .5f * tanhf(head.y / .5f) - head.y;
++	eye.z += .5f * tanhf(head.z / .5f) - head.z;
++	const float distance = screen_radius + eye.z;
++	const float half_width = screen_half_height * view.width / HEIGHT;
++	glBindFramebuffer(GL_FRAMEBUFFER, view.stage_fbo);
++	glViewport(0, 0, view.width * STAGE_SCALE, HEIGHT * STAGE_SCALE);
++	glClear(GL_DEPTH_BUFFER_BIT);
++	glUseProgram(view.stage_program);
++	glUniform3f(view.stage_eye, eye.x, eye.y, eye.z);
++	glUniform4f(view.stage_fov, (-half_width - eye.x) / distance, (half_width - eye.x) / distance,
++		(-screen_half_height - eye.y) / distance, (screen_half_height - eye.y) / distance);
++	glUniform1i(view.stage_width, view.width);
++	glBindVertexArray(view.vao);
++
++	glDisable(GL_DEPTH_TEST);
++	glUniform1i(view.stage_mode, BACKDROP);
++	glDrawArrays(GL_TRIANGLES, 6, 6);
++	glEnable(GL_DEPTH_TEST);
++	glDepthFunc(GL_LEQUAL);
++	glUniform1i(view.stage_mode, TERRAIN);
++	glDrawArrays(GL_TRIANGLES, 12, view.terrain_count);
++	glUniform1i(view.stage_mode, SPRITE);
++	glDrawArrays(GL_TRIANGLES, 12 + view.terrain_count, view.sprite_count);
++	glDisable(GL_DEPTH_TEST);
++	glDrawArrays(GL_TRIANGLES, 12 + view.terrain_count + view.sprite_count, view.hud_count);
++	glUniform1i(view.stage_mode, HUD);
++	glDrawArrays(GL_TRIANGLES, 0, 6);
++}
++
++void race_view_draw(XrPosef eye, XrFovf fov, const xr_eye_target *target)
++{
++	if (!view.ready)
++		return;
++	if (view.racing)
++		draw_stage(eye.position, target->head);
++	glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
++	glViewport(0, 0, target->width, target->height);
++	glDisable(GL_DEPTH_TEST);
++	glUseProgram(view.theatre_program);
++	glUniform3f(view.theatre_eye, eye.position.x, eye.position.y, eye.position.z);
++	glUniform4f(view.theatre_q, eye.orientation.x, eye.orientation.y, eye.orientation.z, eye.orientation.w);
++	glUniform4f(view.theatre_fov, tanf(fov.angleLeft), tanf(fov.angleRight), tanf(fov.angleDown), tanf(fov.angleUp));
++	glUniform4f(view.theatre_screen, screen_radius, screen_half_arc, screen_half_height, view.width);
++	glUniform1i(view.theatre_stereo, view.racing);
++	glBindVertexArray(view.triangle);
++	glDrawArrays(GL_TRIANGLES, 0, 3);
++}
++
++bool race_view_valid(void)
++{
++	return view.ready;
++}
+diff --git a/ports/vr/race_view.h b/ports/vr/race_view.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eaa87586e7834ee820e7413ddf23689f0402dd59
+--- /dev/null
++++ b/ports/vr/race_view.h
+@@ -0,0 +1,17 @@
++#ifndef ORUNNERS_RACE_VIEW_H
++#define ORUNNERS_RACE_VIEW_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include "xr_host.h"
++
++bool race_view_init(void);
++void race_view_destroy(void);
++
++/* Prepare during the board's display callback, before its next simulation tick. */
++bool race_view_capture(bool single_player);
++bool race_view_upload(const uint32_t *pixels, int width, bool racing);
++void race_view_draw(XrPosef eye, XrFovf fov, const xr_eye_target *target);
++bool race_view_valid(void);
++
++#endif
+diff --git a/ports/vr/road.c b/ports/vr/road.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..77bbb74686035d5836a508c71bd9614e8b714ffb
+--- /dev/null
++++ b/ports/vr/road.c
+@@ -0,0 +1,165 @@
++#include "road.h"
++
++#include "game/support.h"
++#include "ram.h"
++
++#include <math.h>
++#include <stdio.h>
++
++#define WORK_RAM_BASE 0x200000u
++#define FULL_TURN 6.28318530717958647692
++#define ANGLE_TO_RAD (FULL_TURN / 4096.0)
++#define FIELD(type, name) offsetof(struct type, name)
++
++typedef struct {
++	double x, y, z;
++} point;
++
++typedef struct {
++	point left, centre, right;
++} cross_section;
++
++static uint16_t read_u16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
++}
++
++static uint32_t read_u32(const uint8_t *p)
++{
++	return read_u16(p) | (uint32_t)read_u16(p + 2) << 16;
++}
++
++static point locate(point p, double cos_yaw, double sin_yaw)
++{
++	return (point){p.x * cos_yaw - p.z * sin_yaw, p.y, p.z * cos_yaw + p.x * sin_yaw};
++}
++
++static road_vertex vertex(point p, double units_per_metre, float side, float shade)
++{
++	return (road_vertex){p.x / units_per_metre, p.y / units_per_metre,
++		-p.z / units_per_metre, side, shade};
++}
++
++static void append_strip(road_mesh *mesh, cross_section a, cross_section b,
++	double units_per_metre, float shade)
++{
++	const road_vertex left = vertex(a.left, units_per_metre, -1, shade);
++	const road_vertex right = vertex(a.right, units_per_metre, 1, shade);
++	const road_vertex next_left = vertex(b.left, units_per_metre, -1, shade);
++	const road_vertex next_right = vertex(b.right, units_per_metre, 1, shade);
++	road_vertex *out = &mesh->vertices[mesh->count];
++
++	out[0] = left;
++	out[1] = right;
++	out[2] = next_left;
++	out[3] = next_left;
++	out[4] = right;
++	out[5] = next_right;
++	mesh->count += 6;
++}
++
++bool road_load(road_mesh *mesh, const char *path, double units_per_metre)
++{
++	uint8_t ram[S32_WORK_RAM_SIZE];
++	FILE *input = fopen(path, "rb");
++	if (!input) {
++		perror(path);
++		return false;
++	}
++	const bool correct_size = fread(ram, 1, sizeof(ram), input) == sizeof(ram)
++		&& fgetc(input) == EOF && !ferror(input);
++	fclose(input);
++	if (!correct_size) {
++		fprintf(stderr, "%s: expected a %zu-byte work RAM capture\n", path, sizeof(ram));
++		return false;
++	}
++
++	const uint8_t *seat = ram + (SCREEN_1 - WORK_RAM_BASE);
++	const uint32_t view_address = read_u32(seat + FIELD(screen, shown_view));
++	const uint32_t view_ring = SCREEN_1 + FIELD(screen, views);
++	if (seat[FIELD(screen, game_mode)] != 6 || !seat[FIELD(screen, race_running)]
++		|| view_address < view_ring || view_address >= view_ring + 8 * sizeof(struct view)
++		|| (view_address - view_ring) % sizeof(struct view)) {
++		fprintf(stderr, "%s: capture must contain an active race in seat 1\n", path);
++		return false;
++	}
++
++	const uint8_t *view = ram + (view_address - WORK_RAM_BASE);
++	const double view_x = (int32_t)read_u32(view + FIELD(view, x));
++	const double view_y = (int32_t)read_u32(view + FIELD(view, y));
++	const double view_z = (int32_t)read_u32(view + FIELD(view, z));
++	const double yaw = read_u16(view + FIELD(view, yaw)) * ANGLE_TO_RAD;
++	const double pitch = read_u16(view + FIELD(view, pitch)) * ANGLE_TO_RAD;
++	const double cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch);
++	const unsigned start = read_u16(view + FIELD(view, window_offset)) & 0x0fffu;
++	const unsigned count = read_u16(seat + FIELD(screen, draw_distance)) >> 7;
++	const unsigned focal = read_u16(seat + FIELD(screen, eye_distance));
++	if (count < 2 || count > ROAD_SEGMENTS || !focal || start % sizeof(struct road_segment)
++		|| !isfinite(units_per_metre) || units_per_metre <= 0) {
++		fprintf(stderr, "%s: invalid road window or scale\n", path);
++		return false;
++	}
++
++	mesh->count = 0;
++	mesh->compared_points = 0;
++	mesh->max_error = 0;
++	double squared_error = 0;
++	cross_section previous = {0};
++	bool have_previous = false;
++	uint16_t last_scale = 0, last_x = 0, last_y = 0;
++	for (unsigned i = 0; i < count; i++) {
++		const unsigned offset = (start + i * sizeof(struct road_segment)) & 0x0fffu;
++		const uint8_t *segment = seat + FIELD(screen, road_segments) + offset;
++		const double x = (int32_t)read_u32(segment + FIELD(road_segment, x)) - view_x;
++		const double y = (int32_t)read_u32(segment + FIELD(road_segment, y)) - view_y;
++		const double z = (int32_t)read_u32(segment + FIELD(road_segment, z)) - view_z;
++		const unsigned half_width = read_u16(segment + FIELD(road_segment, half_width));
++		const double heading = read_u16(segment + FIELD(road_segment, heading)) * ANGLE_TO_RAD;
++		const double dx = cos(heading) * half_width, dz = -sin(heading) * half_width;
++		const cross_section next = {
++			locate((point){x - dx, y, z - dz}, cy, sy),
++			locate((point){x, y, z}, cy, sy),
++			locate((point){x + dx, y, z + dz}, cy, sy)
++		};
++
++		/* The game builds each course step about 128 units apart. A stale
++		   ring entry must never connect across a gap in the captured road. */
++		if (half_width && have_previous) {
++			const double step = hypot(hypot(next.centre.x - previous.centre.x,
++				next.centre.y - previous.centre.y), next.centre.z - previous.centre.z);
++			if (step >= 120 && step <= 136)
++				append_strip(mesh, previous, next, units_per_metre, (offset & 0x100) ? 1.0f : 0.83f);
++		}
++		previous = next;
++		have_previous = half_width != 0;
++
++		const uint8_t *projected = seat + FIELD(screen, projected_segments)
++			+ i * sizeof(struct projected_segment);
++		const uint16_t scale = read_u16(projected + FIELD(projected_segment, scale));
++		const uint16_t sx = read_u16(projected + FIELD(projected_segment, x));
++		const uint16_t sy_screen = read_u16(projected + FIELD(projected_segment, y));
++		/* The native projection intentionally repeats earlier points when
++		   sampling the far road. Compare only the distinct samples. */
++		if (scale && (scale != last_scale || sx != last_x || sy_screen != last_y)) {
++			const double depth = next.centre.z * cp - next.centre.y * sp;
++			const double height = next.centre.y * cp + next.centre.z * sp;
++			if (depth > focal / 2.0) {
++				const double error = hypot(focal * next.centre.x / depth - (int16_t)sx,
++					-(height * focal / depth) - (int16_t)sy_screen);
++				squared_error += error * error;
++				mesh->max_error = fmax(mesh->max_error, error);
++				mesh->compared_points++;
++			}
++		}
++		last_scale = scale;
++		last_x = sx;
++		last_y = sy_screen;
++	}
++
++	if (!mesh->count || !mesh->compared_points) {
++		fprintf(stderr, "%s: no valid road surface or native projection\n", path);
++		return false;
++	}
++	mesh->rms_error = sqrt(squared_error / mesh->compared_points);
++	return true;
++}
+diff --git a/ports/vr/road.h b/ports/vr/road.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..31ca4e4b6a1593ed98cf60d7ae1899ebb13ad7f6
+--- /dev/null
++++ b/ports/vr/road.h
+@@ -0,0 +1,26 @@
++#ifndef ORUNNERS_VR_ROAD_H
++#define ORUNNERS_VR_ROAD_H
++
++#include <stdbool.h>
++#include <stddef.h>
++
++#define ROAD_SEGMENTS 128
++#define ROAD_MAX_VERTICES (6 * (ROAD_SEGMENTS - 1))
++
++typedef struct {
++	float x, y, z;
++	float side, shade;
++} road_vertex;
++
++typedef struct {
++	road_vertex vertices[ROAD_MAX_VERTICES];
++	size_t count;
++	size_t compared_points;
++	double rms_error, max_error;
++} road_mesh;
++
++/* Read the native headless runner's little-endian work_ram.bin. The mesh is
++   relative to the race camera's position and yaw, with a level horizon. */
++bool road_load(road_mesh *mesh, const char *path, double units_per_metre);
++
++#endif
+diff --git a/ports/vr/xr_host.c b/ports/vr/xr_host.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f63b47dd1e9afa7f18257882f5ec37893813ae0
+--- /dev/null
++++ b/ports/vr/xr_host.c
+@@ -0,0 +1,467 @@
++/* Shared OpenXR GLX host. The eye image contains one projection layer. */
++#define XR_USE_PLATFORM_XLIB
++#define XR_USE_GRAPHICS_API_OPENGL
++#define GL_GLEXT_PROTOTYPES
++
++#include <GL/gl.h>
++#include <GL/glx.h>
++#include <openxr/openxr.h>
++#include <openxr/openxr_platform.h>
++
++#include "xr_host.h"
++#include "frame_input.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum { EYES = 2 };
++static const XrViewConfigurationType stereo = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
++static const XrEnvironmentBlendMode opaque = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
++
++typedef struct {
++	XrSwapchain swapchain;
++	XrSwapchainImageOpenGLKHR *images;
++	uint32_t image_count, width, height;
++} eye_target;
++
++struct xr_host {
++	XrInstance instance;
++	XrSession session;
++	XrSpace space;
++	eye_target eyes[EYES];
++	bool running, stopping, focused;
++	GLuint framebuffer, depth;
++	frame_input controls;
++	XrVector3f origin_position;
++	float origin_yaw;
++	bool origin_valid;
++	XrTime recenter_time;
++};
++
++typedef struct {
++	XrVector3f position;
++	float yaw;
++	bool valid;
++	XrTime recenter_time;
++} anchor;
++
++static bool xr_ok(XrInstance instance, XrResult result, const char *call)
++{
++	if (XR_SUCCEEDED(result))
++		return true;
++	char message[XR_MAX_RESULT_STRING_SIZE] = "";
++	if (instance)
++		xrResultToString(instance, result, message);
++	fprintf(stderr, "[openxr] %s: %s (%d)\n", call, message, result);
++	return false;
++}
++
++#define XR(host, call) xr_ok((host)->instance, (call), #call)
++
++static bool extension_available(const char *extension)
++{
++	uint32_t count = 0;
++	if (XR_FAILED(xrEnumerateInstanceExtensionProperties(NULL, 0, &count, NULL)) || !count)
++		return false;
++	XrExtensionProperties *items = calloc(count, sizeof(*items));
++	if (!items)
++		return false;
++	for (uint32_t i = 0; i < count; i++)
++		items[i].type = XR_TYPE_EXTENSION_PROPERTIES;
++	bool found = false;
++	if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, count, &count, items)))
++		for (uint32_t i = 0; i < count; i++)
++			found |= strcmp(items[i].extensionName, extension) == 0;
++	free(items);
++	return found;
++}
++
++static bool draw_target(const xr_host *host, GLuint texture, int w, int h,
++	XrPosef pose, XrFovf fov, XrVector3f head, xr_draw_eye draw, void *data)
++{
++	glBindFramebuffer(GL_FRAMEBUFFER, host->framebuffer);
++	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++		fprintf(stderr, "[vr] incomplete eye framebuffer\n");
++		return false;
++	}
++	glViewport(0, 0, w, h);
++	glEnable(GL_FRAMEBUFFER_SRGB);
++	glClearColor(.004f, .006f, .012f, 1);
++	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++	const xr_eye_target target = {host->framebuffer, w, h, head};
++	draw(pose, fov, &target, data);
++	const GLenum error = glGetError();
++	if (error != GL_NO_ERROR)
++		fprintf(stderr, "[vr] eye draw GL error 0x%x\n", error);
++	return error == GL_NO_ERROR;
++}
++
++static XrPosef road_pose(anchor origin, XrPosef eye)
++{
++	const float dx = eye.position.x - origin.position.x;
++	const float dy = eye.position.y - origin.position.y;
++	const float dz = eye.position.z - origin.position.z;
++	const float s = sinf(-origin.yaw), c = cosf(-origin.yaw);
++	const float sh = sinf(-origin.yaw / 2), ch = cosf(-origin.yaw / 2);
++	const XrQuaternionf q = eye.orientation;
++	return (XrPosef) {
++		.orientation = {ch*q.x + sh*q.z, ch*q.y + sh*q.w, ch*q.z - sh*q.x, ch*q.w - sh*q.y},
++		.position = {c*dx + s*dz, dy, c*dz - s*dx}
++	};
++}
++
++static anchor initial_anchor(const XrView views[EYES])
++{
++	const XrVector3f l = views[0].pose.position, r = views[1].pose.position;
++	const XrQuaternionf q = views[0].pose.orientation;
++	const float forward_x = -2 * (q.x*q.z + q.w*q.y);
++	const float forward_z = 2 * (q.x*q.x + q.y*q.y) - 1;
++	return (anchor){
++		.position = {(l.x+r.x)/2, (l.y+r.y)/2, (l.z+r.z)/2},
++		.yaw = (float)atan2(-(double)forward_x, -(double)forward_z), .valid = true
++	};
++}
++
++static bool create_eye(xr_host *host, eye_target *eye, uint32_t side)
++{
++	const XrSwapchainCreateInfo swap = {
++		.type = XR_TYPE_SWAPCHAIN_CREATE_INFO,
++		.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT,
++		.format = GL_SRGB8_ALPHA8,
++		.width = side, .height = side,
++		.sampleCount = 1, .faceCount = 1, .arraySize = 1, .mipCount = 1
++	};
++	eye->width = side;
++	eye->height = side;
++	if (!XR(host, xrCreateSwapchain(host->session, &swap, &eye->swapchain))
++		|| !XR(host, xrEnumerateSwapchainImages(eye->swapchain, 0, &eye->image_count, NULL)))
++		return false;
++	eye->images = calloc(eye->image_count, sizeof(*eye->images));
++	if (!eye->images)
++		return false;
++	for (uint32_t i = 0; i < eye->image_count; i++)
++		eye->images[i].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
++	uint32_t count = 0;
++	return XR(host, xrEnumerateSwapchainImages(eye->swapchain, eye->image_count, &count,
++		(XrSwapchainImageBaseHeader *)eye->images)) && count == eye->image_count;
++}
++
++static bool host_init(xr_host *host, bool controls)
++{
++	const char *extensions[] = {XR_KHR_OPENGL_ENABLE_EXTENSION_NAME, "XR_VALVE_frame_controller_interaction"};
++	const bool frame_extension = controls && extension_available(extensions[1]);
++	const XrInstanceCreateInfo instance = {
++		.type = XR_TYPE_INSTANCE_CREATE_INFO,
++		.applicationInfo = {.applicationName = "OutRunners VR", .apiVersion = XR_API_VERSION_1_0},
++		.enabledExtensionCount = frame_extension ? 2 : 1, .enabledExtensionNames = extensions
++	};
++	const XrSystemGetInfo system_info = {.type = XR_TYPE_SYSTEM_GET_INFO,
++		.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};
++	XrSystemId system = XR_NULL_SYSTEM_ID;
++	PFN_xrGetOpenGLGraphicsRequirementsKHR get_requirements = NULL;
++	XrGraphicsRequirementsOpenGLKHR requirements = {.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR};
++	if (!XR(host, xrCreateInstance(&instance, &host->instance))
++		|| !XR(host, xrGetSystem(host->instance, &system_info, &system))
++		|| !XR(host, xrGetInstanceProcAddr(host->instance, "xrGetOpenGLGraphicsRequirementsKHR",
++			(PFN_xrVoidFunction *)&get_requirements))
++		|| !get_requirements || !XR(host, get_requirements(host->instance, system, &requirements)))
++		return false;
++
++	GLint major = 0, minor = 0;
++	glGetIntegerv(GL_MAJOR_VERSION, &major);
++	glGetIntegerv(GL_MINOR_VERSION, &minor);
++	const XrVersion version = XR_MAKE_VERSION(major, minor, 0);
++	if (version < requirements.minApiVersionSupported || version > requirements.maxApiVersionSupported) {
++		fprintf(stderr, "[gl] OpenGL %d.%d is outside the runtime's required range\n", major, minor);
++		return false;
++	}
++
++	Display *display = glXGetCurrentDisplay();
++	GLXContext context = glXGetCurrentContext();
++	int config_id = 0, count = 0, visual = 0;
++	if (!display || !context || glXQueryContext(display, context, GLX_FBCONFIG_ID, &config_id) != Success) {
++		fprintf(stderr, "[gl] no current GLX context\n");
++		return false;
++	}
++	const int attrib[] = {GLX_FBCONFIG_ID, config_id, None};
++	GLXFBConfig *configs = glXChooseFBConfig(display, DefaultScreen(display), attrib, &count);
++	if (!configs || count < 1) {
++		if (configs)
++			XFree(configs);
++		return false;
++	}
++	const GLXFBConfig config = configs[0];
++	XFree(configs);
++	if (glXGetFBConfigAttrib(display, config, GLX_VISUAL_ID, &visual) != Success || !visual)
++		return false;
++	const XrGraphicsBindingOpenGLXlibKHR binding = {
++		.type = XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR,
++		.xDisplay = display, .visualid = (uint32_t)visual, .glxFBConfig = config,
++		.glxDrawable = glXGetCurrentDrawable(), .glxContext = context
++	};
++	const XrSessionCreateInfo session = {
++		.type = XR_TYPE_SESSION_CREATE_INFO, .next = &binding, .systemId = system
++	};
++	const XrReferenceSpaceCreateInfo space = {
++		.type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO, .referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL,
++		.poseInReferenceSpace.orientation.w = 1
++	};
++	if (!XR(host, xrCreateSession(host->instance, &session, &host->session))
++		|| !XR(host, xrCreateReferenceSpace(host->session, &space, &host->space)))
++		return false;
++
++	uint32_t format_count = 0, mode_count = 0, view_count = 0;
++	if (!XR(host, xrEnumerateSwapchainFormats(host->session, 0, &format_count, NULL))
++		|| !XR(host, xrEnumerateEnvironmentBlendModes(host->instance, system, stereo, 0, &mode_count, NULL))
++		|| !format_count || !mode_count)
++		return false;
++	int64_t *formats = calloc(format_count, sizeof(*formats));
++	XrEnvironmentBlendMode *modes = calloc(mode_count, sizeof(*modes));
++	bool srgb = false, can_opaque = false;
++	if (formats && modes
++		&& XR(host, xrEnumerateSwapchainFormats(host->session, format_count, &format_count, formats))
++		&& XR(host, xrEnumerateEnvironmentBlendModes(host->instance, system, stereo, mode_count, &mode_count, modes))) {
++		for (uint32_t i = 0; i < format_count; i++)
++			srgb |= formats[i] == GL_SRGB8_ALPHA8;
++		for (uint32_t i = 0; i < mode_count; i++)
++			can_opaque |= modes[i] == opaque;
++	}
++	free(formats);
++	free(modes);
++	if (!srgb || !can_opaque) {
++		fprintf(stderr, "[openxr] need an sRGB swapchain and opaque blend mode\n");
++		return false;
++	}
++	XrViewConfigurationView views[EYES] = {
++		{.type = XR_TYPE_VIEW_CONFIGURATION_VIEW}, {.type = XR_TYPE_VIEW_CONFIGURATION_VIEW}
++	};
++	if (!XR(host, xrEnumerateViewConfigurationViews(host->instance, system, stereo, EYES, &view_count, views))
++		|| view_count != EYES)
++		return false;
++	if (controls && !frame_input_open(&host->controls, host->instance, host->session, frame_extension)) {
++		fprintf(stderr, "[vr] racing actions failed to initialize\n");
++		return false;
++	}
++	uint32_t side = controls ? 1728 : 2160;
++	for (int i = 0; i < EYES; i++) {
++		if (views[i].maxImageRectWidth < side)
++			side = views[i].maxImageRectWidth;
++		if (views[i].maxImageRectHeight < side)
++			side = views[i].maxImageRectHeight;
++	}
++	return side && create_eye(host, &host->eyes[0], side) && create_eye(host, &host->eyes[1], side);
++}
++
++void xr_host_close(xr_host *host)
++{
++	if (!host)
++		return;
++	glDeleteRenderbuffers(1, &host->depth);
++	glDeleteFramebuffers(1, &host->framebuffer);
++	for (int i = 0; i < EYES; i++) {
++		if (host->eyes[i].swapchain)
++			xrDestroySwapchain(host->eyes[i].swapchain);
++		free(host->eyes[i].images);
++	}
++	if (host->space)
++		xrDestroySpace(host->space);
++	if (host->session)
++		xrDestroySession(host->session);
++	if (host->controls.set)
++		xrDestroyActionSet(host->controls.set);
++	if (host->instance)
++		xrDestroyInstance(host->instance);
++	free(host);
++}
++
++static bool poll(xr_host *host, bool *done)
++{
++	for (;;) {
++		XrEventDataBuffer event = {.type = XR_TYPE_EVENT_DATA_BUFFER};
++		const XrResult result = xrPollEvent(host->instance, &event);
++		if (result == XR_EVENT_UNAVAILABLE)
++			return true;
++		if (!xr_ok(host->instance, result, "xrPollEvent"))
++			return false;
++		if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
++			*done = true;
++			return true;
++		}
++		if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
++			const XrEventDataReferenceSpaceChangePending *change =
++				(const XrEventDataReferenceSpaceChangePending *)&event;
++			if (change->referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL)
++				host->recenter_time = change->changeTime;
++		}
++		if (event.type == XR_TYPE_EVENT_DATA_INTERACTION_PROFILE_CHANGED && host->controls.set)
++			frame_input_log_profile(host->instance, host->session);
++		if (event.type != XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
++			continue;
++		const XrEventDataSessionStateChanged *change = (const XrEventDataSessionStateChanged *)&event;
++		const bool focused = change->state == XR_SESSION_STATE_FOCUSED;
++		if (focused != host->focused)
++			fprintf(stderr, "[vr] session %s focus\n", focused ? "gained" : "lost");
++		host->focused = focused;
++		switch (change->state) {
++		case XR_SESSION_STATE_READY: {
++			const XrSessionBeginInfo begin = {
++				.type = XR_TYPE_SESSION_BEGIN_INFO, .primaryViewConfigurationType = stereo
++			};
++			if (!XR(host, xrBeginSession(host->session, &begin)))
++				return false;
++			host->running = true;
++			break;
++		}
++		case XR_SESSION_STATE_STOPPING:
++			if (!XR(host, xrEndSession(host->session)))
++				return false;
++			host->running = false;
++			*done = true;
++			return true;
++		case XR_SESSION_STATE_EXITING:
++		case XR_SESSION_STATE_LOSS_PENDING:
++			*done = true;
++			return true;
++		default:
++			break;
++		}
++	}
++}
++
++static bool frame(xr_host *host, xr_draw_eye draw, void *data, xr_tick *tick)
++{
++	const XrFrameWaitInfo wait = {.type = XR_TYPE_FRAME_WAIT_INFO};
++	const XrFrameBeginInfo begin = {.type = XR_TYPE_FRAME_BEGIN_INFO};
++	XrFrameState state = {.type = XR_TYPE_FRAME_STATE};
++	if (!XR(host, xrWaitFrame(host->session, &wait, &state))
++		|| !XR(host, xrBeginFrame(host->session, &begin)))
++		return false;
++
++	tick->time = state.predictedDisplayTime;
++	tick->period = state.predictedDisplayPeriod;
++	tick->focused = host->focused;
++	tick->rendering = state.shouldRender;
++	tick->pad = frame_input_sample(&host->controls, host->session, tick->focused && tick->rendering);
++
++	XrCompositionLayerProjectionView projections[EYES];
++	const XrCompositionLayerProjection projection = {
++		.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION, .space = host->space,
++		.viewCount = EYES, .views = projections
++	};
++	const XrCompositionLayerBaseHeader *layers[] = {(const XrCompositionLayerBaseHeader *)&projection};
++	XrFrameEndInfo end = {
++		.type = XR_TYPE_FRAME_END_INFO, .displayTime = state.predictedDisplayTime,
++		.environmentBlendMode = opaque, .layers = layers
++	};
++	bool ok = true;
++	if (state.shouldRender) {
++		const XrViewLocateInfo locate = {
++			.type = XR_TYPE_VIEW_LOCATE_INFO, .viewConfigurationType = stereo,
++			.displayTime = state.predictedDisplayTime, .space = host->space
++		};
++		XrView views[EYES] = {{.type = XR_TYPE_VIEW}, {.type = XR_TYPE_VIEW}};
++		XrViewState found = {.type = XR_TYPE_VIEW_STATE};
++		uint32_t count = 0;
++		const XrViewStateFlags valid = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
++		ok = XR(host, xrLocateViews(host->session, &locate, &found, EYES, &count, views));
++		if (ok && count == EYES && (found.viewStateFlags & valid) == valid) {
++			if (!host->origin_valid || (host->recenter_time && state.predictedDisplayTime >= host->recenter_time)) {
++				const anchor origin = initial_anchor(views);
++				host->origin_position = origin.position;
++				host->origin_yaw = origin.yaw;
++				host->origin_valid = true;
++				host->recenter_time = 0;
++			}
++			const anchor origin = {.position = host->origin_position, .yaw = host->origin_yaw};
++			const XrSwapchainImageAcquireInfo acquire = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
++			const XrSwapchainImageWaitInfo ready = {
++				.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO, .timeout = XR_INFINITE_DURATION
++			};
++			const XrSwapchainImageReleaseInfo release = {.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
++			uint32_t images[EYES] = {0};
++			int waited = 0;
++			for (int i = 0; i < EYES && ok; i++) {
++				const eye_target *eye = &host->eyes[i];
++				ok = XR(host, xrAcquireSwapchainImage(eye->swapchain, &acquire, &images[i]))
++					&& XR(host, xrWaitSwapchainImage(eye->swapchain, &ready));
++				if (ok)
++					waited++;
++			}
++			XrPosef eye_poses[EYES];
++			for (int i = 0; i < EYES; i++)
++				eye_poses[i] = road_pose(origin, views[i].pose);
++			const XrVector3f left = eye_poses[0].position, right = eye_poses[1].position;
++			const XrVector3f head = {(left.x + right.x) * .5f, (left.y + right.y) * .5f, (left.z + right.z) * .5f};
++			for (int i = 0; i < EYES && ok; i++) {
++				const eye_target *eye = &host->eyes[i];
++				ok = images[i] < eye->image_count && draw_target(host, eye->images[images[i]].image,
++					eye->width, eye->height, eye_poses[i], views[i].fov, head, draw, data);
++				glFlush();
++				projections[i] = (XrCompositionLayerProjectionView) {
++					.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW, .pose = views[i].pose,
++					.fov = views[i].fov, .subImage = {.swapchain = eye->swapchain,
++						.imageRect.extent = {(int32_t)eye->width, (int32_t)eye->height}}
++				};
++			}
++			if (waited) {
++				glFinish();
++				glBindFramebuffer(GL_FRAMEBUFFER, host->framebuffer);
++				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
++			}
++			for (int i = 0; i < waited; i++)
++				ok = XR(host, xrReleaseSwapchainImage(host->eyes[i].swapchain, &release)) && ok;
++			if (ok)
++				end.layerCount = 1;
++		}
++	}
++	ok = XR(host, xrEndFrame(host->session, &end)) && ok;
++	tick->rendering = ok && end.layerCount;
++	return ok;
++}
++
++xr_host *xr_host_open(bool controls)
++{
++	xr_host *host = calloc(1, sizeof(*host));
++	if (!host)
++		return NULL;
++	if (!host_init(host, controls)) {
++		xr_host_close(host);
++		return NULL;
++	}
++	glGenFramebuffers(1, &host->framebuffer);
++	glGenRenderbuffers(1, &host->depth);
++	glBindRenderbuffer(GL_RENDERBUFFER, host->depth);
++	glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, host->eyes[0].width, host->eyes[0].height);
++	glBindFramebuffer(GL_FRAMEBUFFER, host->framebuffer);
++	glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, host->depth);
++	glBindFramebuffer(GL_FRAMEBUFFER, 0);
++	if (glGetError() != GL_NO_ERROR) {
++		xr_host_close(host);
++		return NULL;
++	}
++	fprintf(stderr, "[vr] OpenXR: %u x %u per eye\n", host->eyes[0].width, host->eyes[0].height);
++	return host;
++}
++
++bool xr_host_step(xr_host *host, xr_draw_eye draw, void *data, xr_tick *tick)
++{
++	*tick = (xr_tick){0};
++	bool done = false;
++	return poll(host, &done) && !done && (!host->running || frame(host, draw, data, tick));
++}
++
++void xr_host_recenter(xr_host *host)
++{
++	host->origin_valid = false;
++}
++
++void xr_host_request_exit(xr_host *host)
++{
++	if (host->running && !host->stopping) {
++		XR(host, xrRequestExitSession(host->session));
++		host->stopping = true;
++	}
++}
+diff --git a/ports/vr/xr_host.h b/ports/vr/xr_host.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..bd078d7ba29a14a7b856f87c4ee4655b68830b10
+--- /dev/null
++++ b/ports/vr/xr_host.h
+@@ -0,0 +1,43 @@
++#ifndef ORUNNERS_XR_HOST_H
++#define ORUNNERS_XR_HOST_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <openxr/openxr.h>
++
++enum vr_button {
++	VR_ACCEPT, VR_BACK, VR_MUSIC, VR_SHIFT_DOWN, VR_SHIFT_UP, VR_START, VR_VIEW,
++	VR_UP, VR_DOWN, VR_LEFT, VR_RIGHT
++};
++#define VR_BUTTON(bit) (1u << (bit))
++
++typedef struct {
++	float steer, menu_y, gas, brake;
++	unsigned buttons;
++} vr_pad;
++
++typedef struct xr_host xr_host;
++
++typedef struct {
++	XrTime time;
++	XrDuration period;
++	bool focused, rendering;
++	vr_pad pad;
++} xr_tick;
++
++typedef struct {
++	unsigned framebuffer;
++	int width, height;
++	XrVector3f head;
++} xr_eye_target;
++
++typedef void (*xr_draw_eye)(XrPosef pose, XrFovf fov, const xr_eye_target *target, void *data);
++
++xr_host *xr_host_open(bool controls);
++void xr_host_close(xr_host *host);
++/* False means the runtime stopped or the session failed. A zero Time is idle. */
++bool xr_host_step(xr_host *host, xr_draw_eye draw, void *data, xr_tick *tick);
++void xr_host_recenter(xr_host *host);
++void xr_host_request_exit(xr_host *host);
++
++#endif
+diff --git a/runtime/include/s32/video.h b/runtime/include/s32/video.h
+index 6d7d911b6803c09dda63e064e749e9ab39062cab..bcb418e950698023da0918cb7e95a45f24d530e5 100644
+--- a/runtime/include/s32/video.h
++++ b/runtime/include/s32/video.h
+@@ -125,6 +125,24 @@ extern s32_tile_observer s32_video_tile_observer;
+    screen, with its mixer's registers as they are now, without blending or color offsets */
+ uint16_t s32_video_tile_pen_color(int screen, int tilemap, uint16_t color, int pen);
+ 
++#ifdef ORUNNERS_VR
++/* A seat-one scanout split at the native mixer. IDs name sprites in the
++   displayed bank; 0 is ordinary scenery and S32_VR_HUD is the text layer. */
++#define S32_VR_SPRITE_SLOTS 0x2000
++#define S32_VR_HUD UINT16_MAX
++typedef struct {
++	uint32_t ground[S32_VIDEO_HEIGHT][S32_VIDEO_MAX_WIDTH];
++	uint32_t distant[S32_VIDEO_HEIGHT][S32_VIDEO_MAX_WIDTH];
++	uint16_t ids[S32_VIDEO_HEIGHT][S32_VIDEO_MAX_WIDTH];
++} s32_vr_layers;
++
++void s32_video_vr_enable(bool enabled);
++void s32_video_vr_capture(bool capture);
++void s32_video_vr_tag_layer(uint16_t head, uint16_t tail, uint16_t layer);
++const s32_vr_layers *s32_video_vr_layers(void);
++const uint16_t *s32_video_vr_depths(void);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/runtime/src/video.c b/runtime/src/video.c
+index 872e22733d3992115a7f54a4e078e9274b0f879a..a0142d8bc14e3395053e48826d1ff3da0bad6c58 100644
+--- a/runtime/src/video.c
++++ b/runtime/src/video.c
+@@ -97,6 +97,10 @@ typedef struct mix_layer
+ typedef struct sprite_drawing
+ {
+ 	uint16_t *row;
++	#ifdef ORUNNERS_VR
++	uint16_t *id_row;
++	uint16_t id;
++#endif
+ 	uint8_t *extra_row;         /* the extra palette's marks of the row (s32_video_use_extra_palette) */
+ 	uint8_t extra;              /* this sprite's marks: EXTRA_COLOURS, EXTRA_GHOST */
+ 	const area *inside;         /* the clip it draws in */
+@@ -135,6 +139,38 @@ static struct
+ 	clip_runs runs;
+ } video;
+ 
++#ifdef ORUNNERS_VR
++static struct {
++	bool enabled, capture;
++	uint16_t ids[2][HEIGHT][WIDTH];
++	uint16_t pending_depths[S32_VR_SPRITE_SLOTS];
++	uint16_t shown_depths[2][S32_VR_SPRITE_SLOTS];
++	s32_vr_layers layers;
++} vr_scanout;
++
++void s32_video_vr_enable(bool enabled)
++{
++	vr_scanout.enabled = enabled;
++}
++
++void s32_video_vr_capture(bool capture)
++{
++	vr_scanout.capture = capture;
++}
++
++const s32_vr_layers *s32_video_vr_layers(void)
++{
++	return &vr_scanout.layers;
++}
++
++const uint16_t *s32_video_vr_depths(void)
++{
++	return vr_scanout.shown_depths[video.shown_sprites];
++}
++#endif
++
++static bool overlay_on;
++
+ static const uint16_t transparent_row[WIDTH] = { 0 };
+ 
+ /* A sprite pixel's marks (the extra palette's plane) */
+@@ -193,6 +229,39 @@ static uint16_t sprite_word(uint32_t index)
+ 	return word;
+ }
+ 
++#ifdef ORUNNERS_VR
++/* Walk this depth chain before the game appends the next layer. The copy in
++   the second command list has the same slots, offset by 0x300. */
++void s32_video_vr_tag_layer(uint16_t head, uint16_t tail, uint16_t layer)
++{
++	if (!vr_scanout.enabled)
++		return;
++	const unsigned mask = S32_VR_SPRITE_SLOTS - 1;
++	unsigned slot = head & mask;
++	const unsigned stop = (tail >> 4) & mask;
++	for (unsigned visited = 0; slot != stop && visited < S32_VR_SPRITE_SLOTS; visited++)
++	{
++		const uint16_t command = sprite_word(slot * 8);
++		switch (command >> 14)
++		{
++			case 0:
++				vr_scanout.pending_depths[slot] = layer + 1;
++				vr_scanout.pending_depths[(slot + 0x300) & mask] = layer + 1;
++				slot = (slot + ((command & 0x3000) == 0x3000 ? 3u : 1u)) & mask;
++				break;
++			case 1:
++				slot = (slot + 1) & mask;
++				break;
++			case 2:
++				slot = command & mask;
++				break;
++			default:
++				return;
++		}
++	}
++}
++#endif
++
+ static uint32_t big_endian_word(const uint8_t *at)
+ {
+ 	return (uint32_t)at[0] << 24 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 8 | at[3];
+@@ -854,6 +923,10 @@ static void put_sprite_pixel(const sprite_drawing *sprite, int x, int pen, int s
+ 	if (!sprite->shadow)
+ 	{
+ 		sprite->row[x] = (uint16_t)pixel;
++#ifdef ORUNNERS_VR
++		if (sprite->id_row)
++			sprite->id_row[x] = sprite->id;
++#endif
+ 		if (sprite->extra_row)
+ 			sprite->extra_row[x] = sprite->extra;
+ 	}
+@@ -1051,6 +1124,10 @@ static int draw_sprite(uint32_t entry, int x_offset, int y_offset, const area *i
+ 			if (video.extra_used)
+ 				sprite.extra_row = video.extra_pixels[screen][video.shown_sprites ^ 1][row];
+ 			sprite.outside_row = row >= outside->top && row <= outside->bottom;
++#ifdef ORUNNERS_VR
++			sprite.id_row = vr_scanout.enabled && !overlay_on && !screen ? vr_scanout.ids[video.shown_sprites ^ 1][row] : NULL;
++			sprite.id = (uint16_t)(entry / 8 + 1);
++#endif
+ 			draw_sprite_row(&sprite, from_ram, bank, address, x, x_end, x_delta, x_zoom, end_pen);
+ 		}
+ 		/* the zoom steps through the source rows */
+@@ -1156,12 +1233,21 @@ void s32_video_sprites(bool erase, bool draw)
+ 
+ 			for (size_t index = 0; index < (size_t)HEIGHT * WIDTH; index++)
+ 				shown[index] = 0xffff;
++#ifdef ORUNNERS_VR
++			if (screen == 0 && vr_scanout.enabled)
++				memset(vr_scanout.ids[video.shown_sprites], 0, sizeof(vr_scanout.ids[0]));
++#endif
+ 			if (video.extra_used)
+ 				memset(video.extra_pixels[screen][video.shown_sprites], 0, sizeof(video.extra_pixels[screen][0]));
+ 		}
+ 	if (draw)
+ 	{
+ 		video.shown_sprites ^= 1;
++#ifdef ORUNNERS_VR
++		if (vr_scanout.enabled)
++			memcpy(vr_scanout.shown_depths[video.shown_sprites ^ 1], vr_scanout.pending_depths,
++				sizeof(vr_scanout.pending_depths));
++#endif
+ 		draw_sprites(0);
+ 	}
+ }
+@@ -1171,7 +1257,6 @@ void s32_video_sprites(bool erase, bool draw)
+ #define OVERLAY_ENTRY 0x1F00    /* where the overlay's list goes in sprite RAM, for the time it is drawn */
+ 
+ static uint16_t overlay_saved[S32_SCREENS][HEIGHT][WIDTH];
+-static bool overlay_on;
+ 
+ void s32_video_overlay_sprites(const uint8_t *list, size_t size)
+ {
+@@ -1410,6 +1495,50 @@ static void mix(int screen, int drawn)
+ 	s32_workers_rows(mix_rows, &setup, video.visible.top, video.visible.bottom);
+ }
+ 
++#ifdef ORUNNERS_VR
++static uint32_t capture_tile(const mixing *m, const mix_layer *item, uint16_t pixel, int shadow)
++{
++	const uint16_t value = palette_color(0, item, pixel);
++	uint32_t packed = 0xff000000u;
++	for (int i = 0; i < 3; i++)
++	{
++		int channel = ((value >> (i * 5)) & 31) + m->offsets[item->offsets][i];
++		if (shadow)
++			channel = shift_down(channel, 1);
++		channel = channel < 0 ? 0 : channel > 31 ? 31 : channel;
++		packed |= (uint32_t)channel << (19 - i * 8);
++	}
++	return packed;
++}
++
++static void capture_race_pixel(const mixing *m, const mix_layer *order, const uint16_t *const *rows,
++	const mix_layer *visible, int x, int y, int sprite_x, int sprite_y, int shadow)
++{
++	/* Seat one's road is NBG2 (mixer register 26). Keep what the tiles
++	   drew under the sprites, and the distant picture under the road. */
++	uint32_t ground = 0;
++	for (const mix_layer *item = order;; item++)
++	{
++		const int index = item->index;
++		if (index == LAYER_SPRITES || index == LAYER_TEXT)
++			continue;
++		const uint16_t pixel = rows[index][x] & 0x1fff;
++		if (!pixel && index != LAYER_BACKDROP)
++			continue;
++		if (index == LAYER_NBG2)
++			ground = capture_tile(m, item, pixel, visible->index == index ? shadow : 0);
++		else
++		{
++			vr_scanout.layers.distant[y][x] = capture_tile(m, item, pixel, 0);
++			break;
++		}
++	}
++	vr_scanout.layers.ground[y][x] = ground;
++	vr_scanout.layers.ids[y][x] = visible->index == LAYER_TEXT ? S32_VR_HUD
++		: visible->index == LAYER_SPRITES ? vr_scanout.ids[video.shown_sprites][sprite_y][sprite_x] : 0;
++}
++#endif
++
+ static void mix_rows(void *context, int first_row, int last_row)
+ {
+ 	const mixing *setup = (const mixing *)context;
+@@ -1497,6 +1626,10 @@ static void mix_rows(void *context, int first_row, int last_row)
+ 			green = green > 31 ? 31 : (green > 0 ? green : 0);
+ 			blue = blue > 31 ? 31 : (blue > 0 ? blue : 0);
+ 			video.frame[screen][y][x] = (uint32_t)red << 19 | (uint32_t)green << 11 | (uint32_t)blue << 3;
++#ifdef ORUNNERS_VR
++			if (!screen && vr_scanout.capture)
++				capture_race_pixel(setup, orders[group], rows, first, x, y, sprite_x, sprite_y, shadow);
++#endif
+ 		}
+ 	}
+ }
+diff --git a/src/engine/sprites.c b/src/engine/sprites.c
+index e29ea7da2a770611b813f9f50791aa8a161fff0b..08084d3e8e2a134fef9435d25869b622057b6f40 100644
+--- a/src/engine/sprites.c
++++ b/src/engine/sprites.c
+@@ -10,6 +10,9 @@
+  *    tools/decompile.py, with the names of symbols.txt.
+  */
+ #include "game.h"
++#ifdef ORUNNERS_VR
++#include "s32/video.h"
++#endif
+ 
+ /* Draws the object's sprite, unless flags bit 1 is set or the screen's sprite list is full: field 3E
+    picks the routine (draw_object_mode_jumps): some project the object's road position (1C) with its
+@@ -796,6 +799,14 @@ void finish_sprite_list(void)
+ 	chain_tail = sprite_list_switch->list;
+ 	if (screen->sprite_groups != 0u)
+ 	{
++		#ifdef ORUNNERS_VR
++		for (uint16_t layer = 0; layer < 0x1a0; layer++)
++		{
++			const struct depth_list *list = &screen->depth_layers[layer];
++			if (list->head)
++				s32_video_vr_tag_layer(list->head, list->tail, layer);
++		}
++#endif
+ 		depth_list = &screen->depth_layers[0];
+ 		layer_octets = 0x34u;
+ 		empty_head = 0u;

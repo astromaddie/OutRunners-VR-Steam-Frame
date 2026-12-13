@@ -1,0 +1,29 @@
+{
+  "id": "out",
+  "folder": "OutRunnersVR",
+  "title": "OutRunners VR",
+  "inputs": {
+    "rom": "orunners.zip or outrunners.assets"
+  },
+  "tool": "SteamLinuxRuntime_4-arm64",
+  "extensions": [
+    ".zip",
+    ".assets"
+  ],
+  "local_build": false,
+  "executables": [
+    "OutRunners"
+  ],
+  "files": [
+    "LICENSE",
+    "OutRunners",
+    "font-LICENSE.txt",
+    "font.bmp",
+    "input-prompts-LICENSE.txt",
+    "input_prompts.bmp",
+    "openxr-LICENSE.txt"
+  ],
+  "state_dirs": [
+    "."
+  ]
+}
